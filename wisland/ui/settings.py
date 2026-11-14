@@ -2970,9 +2970,12 @@ class UpdatePanel(QtWidgets.QWidget):
 
         message = str(result.get("message") or "上次更新没有完成。")
         self._set_status(f"上次更新失败：{message}", "danger")
-        parts = [f"备份位置：{backup}"] if backup else []
-        parts.append("可退出 wisland 后把 data/updates 里的 *.old-* 备份改回原名恢复旧版本")
-        self._set_detail("；".join(parts) + "。")
+        # 失败提示跟随更新结果：自动回滚成功 / 新版本仍在运行 / 需手动恢复，由
+        # packaged_update.failure_detail() 统一拼装（旧结果没有 hint 时回退到固定文案）。
+        detail = packaged_update.failure_detail(result)
+        if detail and not detail.endswith("。"):
+            detail += "。"
+        self._set_detail(detail)
 
     def _packaged_download_clicked(self):
         """打包版：确认后后台下载并校验，成功后再启动 helper 退出替换。"""

@@ -707,6 +707,12 @@ def main():
 
     # ---------------- 启动 ----------------
     island.show()
+    # 打包版更新后的启动握手：新版本确认能起来才让 helper 删掉 startup-pending.json；
+    # 否则 helper 会在 STARTUP_PROBE_SECONDS 内判定启动失败并自动回滚旧版本。
+    # 源码模式没有更新流程，行为保持不变。
+    if getattr(sys, "frozen", False):
+        QtCore.QTimer.singleShot(
+            1500, lambda: packaged_update.confirm_startup(ROOT, APP_VERSION))
     for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify, ctx.dsh, ctx.stocks,
               ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
         try:

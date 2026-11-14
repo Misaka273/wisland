@@ -458,15 +458,19 @@ def _remove_path(path: Path) -> None:
         pass
 
 
-def _move_path(src: Path, dst: Path) -> None:
-    """目录 / 文件移动：同卷优先 rename，跨卷退回 shutil.move。"""
+def _rename_path(src: Path, dst: Path) -> None:
+    """目录换装专用：只做同卷 rename，绝不退回 ``shutil.move`` 的“复制 + 删源”。
+
+    目录里只要有一个文件被其他进程打开（编辑器、杀毒软件、正在运行的 Python），
+    Windows 的目录 rename 就会失败；此时 ``shutil.move`` 会先 copytree 再 rmtree 源目录，
+    复制可能成功、删源却失败，最终把旧目录删掉一半——打包版更新曾因此把 ``_internal``
+    删坏、导致 Qt 平台插件消失。所以这里只允许 ``os.replace``：失败直接抛 ``OSError``
+    交给调用方取消 / 回滚，磁盘上的旧文件保持原样，绝不复制后删源。
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
+    if dst.exists() or dst.is_symlink():
         raise OSError(f"目标已经存在：{dst}")
-    try:
-        os.replace(src, dst)
-    except OSError:
-        shutil.move(str(src), str(dst))
+    os.replace(src, dst)
 
 
 def _atomic_copy_replace(src: Path, dest: Path) -> None:
@@ -509,7 +513,7 @@ def _protected(rel: Path) -> bool:
 
 
 def _rollback(ops: list[tuple[str, Path, Path | None]]) -> list[str]:
-    """按相反顺序回滚；返回无法回滚的条目说明。"""
+    """按相反顺序回滚；返回无法回滚的条目说明（含备份位置，方便手动恢复）。"""
     errors: list[str] = []
     for kind, target, backup in reversed(ops):
         try:
@@ -518,7 +522,7 @@ def _rollback(ops: list[tuple[str, Path, Path | None]]) -> list[str]:
                 if backup is not None:
                     if not backup.exists():
                         raise OSError("备份目录不存在")
-                    _move_path(backup, target)
+                    _rename_path(backup, target)
             else:
                 if backup is not None:
                     if not backup.exists():
@@ -526,8 +530,11 @@ def _rollback(ops: list[tuple[str, Path, Path | None]]) -> list[str]:
                     _atomic_copy_replace(backup, target)
                 else:
                     _remove_path(target)
-        except Exception:  # noqa: BLE001
-            errors.append(target.name)
+        except Exception as exc:  # noqa: BLE001 - 单条失败不能中断整个回滚
+            detail = f"（备份：{backup}）" if backup is not None else ""
+            print(f"[updater] 回滚 {target.name} 失败 {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            errors.append(f"{target.name}{detail}")
     return errors
 
 
@@ -658,15 +665,23 @@ def apply_update(root: Path, stage: Path, expected_version: str | None = None,
                 had_old = target.is_dir() and not target.is_symlink()
                 if had_old:
                     backup.parent.mkdir(parents=True, exist_ok=True)
-                    _move_path(target, backup)
+                    try:
+                        _rename_path(target, backup)
+                    except OSError:
+                        # 目录 rename 被占用（编辑器 / 杀毒软件 / 本进程）时不能退回
+                        # “复制 + 删源”：那会把旧目录删一半。此刻还没动任何文件，
+                        # 直接取消更新，磁盘保持原样（外层会追加“（未修改任何文件）”）。
+                        raise UpdateError(
+                            "程序文件被占用，无法备份（可能被编辑器或杀毒软件占用），"
+                            "更新已取消。") from None
                     backup_created = True
                 elif target.exists():
                     raise UpdateError(f"程序目录 {rel.as_posix()} 不是普通目录，已取消更新。")
                 try:
-                    _move_path(src, target)
+                    _rename_path(src, target)
                 except Exception:
                     if had_old and backup.exists() and not target.exists():
-                        _move_path(backup, target)
+                        _rename_path(backup, target)
                     raise
                 undo.append(("dir", target, backup if had_old else None))
             else:
