@@ -7,6 +7,8 @@
     "font_family": "",
     "hide_fullscreen": false,
     "keep_on_top": true,
+    "hug_fullscreen": true,
+    "avoid_other_islands": true,
     "hover_expand": true,
     "hover_expand_ms": 120,
     "collapse_delay_ms": 320,
@@ -209,10 +211,29 @@
     "app": ""
   },
   "translate": {
+    "target_language": "简体中文",
     "api_key": "",
     "base_url": "https://api.deepseek.com",
     "model": "deepseek-flash",
-    "import_from": ""
+    "import_from": "",
+    "custom_enabled": false,
+    "custom_protocol": "openai",
+    "custom_auth": "x-api-key",
+    "custom_headers": {},
+    "platform": "",
+    "platform_model": "",
+    "region": "cn",
+    "keys": {
+      "deepseek": "",
+      "kimi": "",
+      "moonshot": "",
+      "minimax": "",
+      "alibaba": "",
+      "gemini": "",
+      "grok": "",
+      "doubao": "",
+      "opencodego": ""
+    }
   },
   "apps": {
     "restore_hotkey": {
@@ -256,11 +277,6 @@
     }
   },
   "learn": {
-    "deck": "日语::生词",
-    "ankiconnect_url": "",
-    "auto_sync": false,
-    "screenshot": false,
-    "player_title": "",
     "source": ""
   },
   "clipboard": {

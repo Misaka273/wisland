@@ -124,7 +124,11 @@ def deform(pts, cx: float, cy: float, vx: float, vy: float, half_extent: float,
         nx, ny = rx / d, ry / d
         if amt >= 0.004:
             s = nx * dx + ny * dy                 # 1 = 前缘, -1 = 后缘
-            tf = (1.0 - s) * 0.5
+            # 单位向量点积的浮点误差可能让 s 略微越过 ±1（实测出现过 1.0000000000000002），
+            # 于是 (1-s)*0.5 = -1.1e-16 < 0：负数做分数次幂在 Python 里返回**复数**，
+            # 复数的点坐标传进 QPainterPath.cubicTo() 会抛 "must be real number, not complex"。
+            # 夹紧到 [0,1] 保证 tf ** 1.2 / tf ** 1.6 恒为实数。
+            tf = clamp((1.0 - s) * 0.5, 0.0, 1.0)
             along = rx * dx + ry * dy
             perp_x, perp_y = rx - along * dx, ry - along * dy
             squeeze = 1.0 - 0.38 * amt * tf ** 1.2

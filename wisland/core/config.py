@@ -32,6 +32,8 @@ DEFAULTS: dict = {
         "font_family": "",          # 自定义字体（本机字体库里的 family 名）；空 = 内置字体栈
         "hide_fullscreen": False,      # True = 前台全屏（游戏/视频）时隐藏灵动岛
         "keep_on_top": True,           # True = 始终置顶（默认）；False = 允许被其他窗口盖住
+        "hug_fullscreen": True,        # True = 前台全屏（任务栏被遮住）时贴到物理屏幕边缘，不留任务栏那一段空隙
+        "avoid_other_islands": True,   # True = 被其他置顶悬浮窗（如另一个灵动岛）挡住时沿吸附边让位，被压住时重新置顶
         "hover_expand": True,          # False = 悬停不自动展开，单击才展开；长按 / 拖拽不算点击
         "hover_expand_ms": 120,
         "collapse_delay_ms": 320,
@@ -148,10 +150,30 @@ DEFAULTS: dict = {
         "app": "",                   # clash-verge.exe 路径（「打开 Clash Verge」按钮用）
     },
     "translate": {
+        "target_language": "简体中文",  # 文本和剪贴板翻译的目标语言
         "api_key": "",
         "base_url": "https://api.deepseek.com",
         "model": "deepseek-flash",
         "import_from": "",           # 可选：从另一个 JSON 配置的 translate.api_key 读取 Key
+        "custom_enabled": False,     # True = 用下面的自定义接口，忽略平台与模型
+        "custom_protocol": "openai", # openai / anthropic / responses
+        "custom_auth": "x-api-key",  # Anthropic Messages 的鉴权方式
+        "custom_headers": {},       # 该自定义接口附带的请求头
+        "platform": "",              # builtin:<provider> / local:<provider> / import:<来源配置>；空 = 沿用旧版直连
+        "platform_model": "",        # 选中平台下用的模型；空 = 该平台清单里的第一个
+        "region": "cn",              # cn / global：有双域名的平台走国内站还是国际站
+        # 各平台自己的 API Key；只有选中该平台时才会用到
+        "keys": {
+            "deepseek": "",
+            "kimi": "",
+            "moonshot": "",
+            "minimax": "",
+            "alibaba": "",
+            "gemini": "",
+            "grok": "",
+            "doubao": "",
+            "opencodego": "",
+        },
     },
     "apps": {
         # 托盘里的应用（窗口被隐藏）：发送应用自己的"显示窗口"热键让它恢复（微信默认 Ctrl+Alt+W）
@@ -175,12 +197,7 @@ DEFAULTS: dict = {
                       "context_lines": 3},
     },
     "learn": {
-        "deck": "日语::生词",          # Anki 牌组
-        "ankiconnect_url": "",        # 留空 = 本机 127.0.0.1:8765；AnkiConnect Android 填 手机IP:8765
-        "auto_sync": False,           # 加词后 / 每 20 秒自动推送到 Anki（Anki 开着时）
-        "screenshot": False,          # 加词时截取播放器画面作为卡片配图
-        "player_title": "",           # 播放器窗口标题关键字（截图用），如 "Kazumi"
-        "source": "",
+        "source": "",                 # 卡片来源标记，写进单词本 cards.source；留空即不标注
     },
     "clipboard": {"max": 10},      # 只保留最近 10 条（置顶的不计）
     "launcher": [                   # 主页底部的应用启动器；可放任意文件

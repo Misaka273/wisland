@@ -2,45 +2,44 @@
 """实时字幕服务：包装移植来的 Pipeline，供翻译页和灵动岛收起态使用。"""
 from __future__ import annotations
 
-import json
-import os
 import threading
 
 from PySide6 import QtCore
 
-from ..core.config import cfg, expand
+from ..core.config import cfg
+from ..services.translate_platforms import resolve as resolve_translate
 from .download import DownloadCancelled, download_models, models_ready
+
+
+def _translate_info() -> dict:
+    """翻译接口统一解析（平台 / 自定义 / 旧版直连）；实时字幕与翻译页共用。"""
+    return resolve_translate()
 
 
 class _LiveConfig:
     """给 Pipeline / Translator 用的配置适配器：读 wisland config.json 的 live.* 节，
-    翻译 Key 与 wisland 翻译页共用（translate.api_key，或 translate.import_from 指向的译声配置）。"""
+    翻译 Key、接口地址与模型统一走 translate_platforms.resolve()。"""
 
     def get(self, path: str, default=None):
-        if path == "translate.api_key":
-            return _api_key()
-        if path in ("translate.base_url", "translate.model"):
-            v = cfg.get(path)
-            if v:
-                return v
+        if path in ("translate.api_key", "translate.base_url", "translate.model"):
+            info = _translate_info()
+            if path == "translate.api_key":
+                return info.get("api_key") or default
+            if path == "translate.base_url":
+                return info.get("base_url") or default
+            return info.get("model") or default
         v = cfg.get("live." + path)
         return default if v is None else v
 
     def set(self, path, value, save=True):
         cfg.set("live." + path, value, save)
 
+    def resolve_translate(self) -> dict:
+        return _translate_info()
+
 
 def _api_key() -> str:
-    key = str(cfg.get("translate.api_key") or "").strip()
-    if key:
-        return key
-    src = expand(cfg.get("translate.import_from") or "")
-    if src and os.path.exists(src):
-        try:
-            return str(json.load(open(src, encoding="utf-8")).get("translate", {}).get("api_key") or "")
-        except Exception:  # noqa: BLE001
-            return ""
-    return ""
+    return str(_translate_info().get("api_key") or "")
 
 
 class LiveService(QtCore.QObject):

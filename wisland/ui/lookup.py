@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""查词弹窗：点字幕里的日语单词弹出；显示读音与词典释义，可加入单词本 / 同步到 Anki。"""
+"""查词弹窗：点字幕里的日语单词弹出；显示读音与词典释义，可加入单词本。"""
 from __future__ import annotations
 
 import html
@@ -39,15 +39,13 @@ class LookupPopup(QtWidgets.QWidget):
         self.body.setOpenLinks(False)
         self.body.viewport().setAutoFillBackground(False)
         self.btn_add = PillButton("加入单词本", G.ADD, height=30, primary=True)
-        self.btn_push = PillButton("加入并同步 Anki", G.REFRESH, height=30)
-        self.btn_add.clicked.connect(lambda: self._add(False))
-        self.btn_push.clicked.connect(lambda: self._add(True))
+        self.btn_add.clicked.connect(self._add)
         close = IconButton(G.CLOSE, 28, 11, "关闭")
         close.clicked.connect(self.hide)
         self.status = QtWidgets.QLabel()
         self.status.setFont(ui_font(11))
         self.setLayout(vbox(hbox((self.header, 1), close), self.edit, (self.body, 1),
-                            hbox(self.btn_add, self.btn_push, None, self.status, spacing=6),
+                            hbox(self.btn_add, None, self.status, spacing=6),
                             spacing=8, margins=(16, 12, 12, 12)))
         self._watch = QtCore.QTimer(self, interval=25, timeout=self._outside_check)
         self._armed = False
@@ -174,7 +172,7 @@ class LookupPopup(QtWidgets.QWidget):
         self.btn_add.setEnabled(True)
         self.status.setText("已在单词本" if exists else "")
 
-    def _add(self, push: bool):
+    def _add(self):
         from ..learn.service import meaning_for_card
         e0 = self._entries[0] if self._entries else None
         word = e0.term if e0 else (self._ctx.get("word") or self.edit.text().strip())
@@ -184,13 +182,13 @@ class LookupPopup(QtWidgets.QWidget):
         try:
             self.learn.add_card(word=word, reading=reading, meaning=meaning_for_card(self._entries),
                                 sentence=self._ctx.get("sentence", ""), sentence_zh=self._ctx.get("sentence_zh", ""),
-                                audio=self._ctx.get("audio"), push=push)
+                                audio=self._ctx.get("audio"))
         except Exception as e:  # noqa: BLE001
             self.status.setText(f"保存失败：{e}")
             return
         self.btn_add.set_text("✓ 已加入")
         self.btn_add.setEnabled(False)
-        self.status.setText("同步中…" if push else "")
+        self.status.setText("")
         QtCore.QTimer.singleShot(700, self.hide)
 
 

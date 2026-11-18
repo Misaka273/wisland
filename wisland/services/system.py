@@ -611,7 +611,12 @@ class WindowService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             return False
 
-    def foreground_is_fullscreen(self, own_hwnd=None) -> bool:
+    def foreground_is_fullscreen(self, own_hwnd=None, screen_hwnd=None) -> bool:
+        """前台窗口是否铺满了整块显示器（游戏 / 全屏视频）。
+
+        参照显示器默认取前台窗口所在的那块；给定 screen_hwnd 时改用该窗口所在的显示器，
+        这样多显示器下游戏全屏在别的屏，灵动岛所在屏（任务栏正常显示）不会误判成全屏。
+        """
         try:
             fg = _u32.GetForegroundWindow()
             if not fg or fg == _u32.GetShellWindow():
@@ -631,7 +636,7 @@ class WindowService(QtCore.QObject):
                 return False
             mi = _MONITORINFO()
             mi.cbSize = ctypes.sizeof(_MONITORINFO)
-            hm = _u32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+            hm = _u32.MonitorFromWindow(screen_hwnd or fg, MONITOR_DEFAULTTONEAREST)
             if not hm or not _u32.GetMonitorInfoW(hm, ctypes.byref(mi)):
                 return False
             m = mi.rcMonitor

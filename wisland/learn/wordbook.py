@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""单词本：保存查过/想记的词，带例句、译文、例句音频与截图。SQLite 本地存储。"""
+"""单词本：保存查过/想记的词，带例句、译文、例句音频。SQLite 本地存储。"""
 from __future__ import annotations
 
 import sqlite3
@@ -30,7 +30,7 @@ class Card:
     image: str
     source: str
     created: float
-    exported: int     # 0=未导出 1=已导出 .apkg 2=已推送 AnkiDroid
+    exported: int     # 0=未导出 1=已导出（历史字段，导出能力移除后保持原值不变）
     note: str = ""
 
 

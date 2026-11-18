@@ -694,19 +694,36 @@ def main():
     tray.activated.connect(lambda r: island.toggle() if r == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger else None)
     tray.show()
 
-    # ---------------- 全屏时隐藏 ----------------
+    # ---------------- 全屏时隐藏 / 贴边 ----------------
     def check_fullscreen():
+        # 每拍重新读配置：「全屏时贴到屏幕边缘」保存后 ≤1 秒生效，不需要额外的热更新接线
+        try:
+            hwnd = int(island.winId())
+            # 两个判定的参照屏不同：
+            # - 贴边只关心灵动岛所在那块屏的任务栏是否被盖住，所以参照屏用灵动岛自己的窗口；
+            # - 隐藏沿用旧行为（任意屏幕上出现前台全屏就隐藏），多显示器下不悄悄改变老用户的选择。
+            full_here = ctx.windows.foreground_is_fullscreen(hwnd, hwnd)
+            full_any = ctx.windows.foreground_is_fullscreen(hwnd)
+        except Exception:  # noqa: BLE001
+            full_here = full_any = False
+        # 首拍会同步重算几何（move / 取背景 / update），异常单独兜住，不能打断 main()：
+        # 打包版被启动握手判定为启动失败会自动回滚。
+        try:
+            island.set_edge_flush(full_here and bool(cfg.get("island.hug_fullscreen", True)))
+        except Exception:  # noqa: BLE001
+            pass
         if not cfg.get("island.hide_fullscreen", True):
             island.set_fullscreen_hidden(False)
             return
         try:
-            island.set_fullscreen_hidden(ctx.windows.foreground_is_fullscreen(int(island.winId())))
+            island.set_fullscreen_hidden(full_any)
         except Exception:  # noqa: BLE001
             pass
     fs_timer = QtCore.QTimer(app, interval=1000, timeout=check_fullscreen)
 
     # ---------------- 启动 ----------------
     island.show()
+    check_fullscreen()              # 先定一次位：启动时前台就是全屏的话，灵动岛直接贴边，不从工作区滑过去
     # 打包版更新后的启动握手：新版本确认能起来才让 helper 删掉 startup-pending.json；
     # 否则 helper 会在 STARTUP_PROBE_SECONDS 内判定启动失败并自动回滚旧版本。
     # 源码模式没有更新流程，行为保持不变。

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import time
 from ctypes import wintypes
 
@@ -27,6 +28,7 @@ from .glass import Backdrop, exclude_from_capture
 from .nav import NavBar
 from .shape import body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
 from .theme import G, theme
+from .zorder import foreign_topmost_blockers, nearest_free_center, to_logical, to_physical
 
 Qt = QtCore.Qt
 user32 = ctypes.WinDLL("user32")
@@ -41,6 +43,17 @@ JOIN = 30.0                      # 靠近到这个距离时液桥伸出
 EDGE_MARGIN = 6
 LONG_PRESS_MS = 420              # 按住超过这么久算长按：不展开（长按多半是想拖动或误按）
 DRAG_SLOP_MIN = 8                # 至少 8 逻辑像素：单击时的手抖不再被当成拖动
+AVOID_INTERVAL_MS = 1200         # 与其他置顶悬浮窗的避让检测间隔
+AVOID_GAP = 8                    # 让位后与对方窗口之间至少留的间距（逻辑 px）
+AVOID_CONFIRM = 2                # 同一结论连续确认几次才真正挪动（对方一闪而过时不挪岛）
+AVOID_BUCKET = 24                # 判定键的容差桶（逻辑 px）：偏移变几个像素不算新结论，避免邻窗抖动重置确认
+AVOID_ACT_MS = 1500              # 两次让位动作之间的最小间隔
+AVOID_GRACE_S = 3.0              # 让位动作后这段时间内不抢 z 序，等弹簧落稳
+AVOID_VERDICT_TTL_S = 2 * AVOID_INTERVAL_MS / 1000.0   # "move" 抑制自救的时限：遮挡物一直移动时超时后允许自救
+RESCUE_INTERVAL_S = 2.0          # 被覆盖后重新置顶的最小重试间隔
+RESCUE_TRIES = 3                 # 这么多次抬升仍被抢回就停手
+RESCUE_WINDOW_S = 10.0           # 统计抬升次数的窗口
+RESCUE_HOLD_S = 10.0             # 停手时长
 
 # 新消息呼吸灯的光带剖面 (t, α)：t = 离吸附边的距离 / 光带厚度。
 # 最前面 7% 是贴着边的那根亮线，之后迅速衰减成余光，末端收到 0 —— 渐变到 0 才不会留下一条硬边。
@@ -263,6 +276,20 @@ class Island(QtWidgets.QWidget):
         self.fy = Spring(0, 900, 0.78, 0.2)
         self.along = Spring(0, 260, 0.72, 0.2)
         self.gap = Spring(0, 320, 0.40, 0.2)
+        self.hug = Spring(0.0, 320, 0.9, 0.004)   # 0 = 让开任务栏的工作区边缘，1 = 物理屏幕边缘
+        self._hug_ready = False                    # 首次判定（启动第一拍）直接到位，不从 0 滑进来
+        # 与其他置顶悬浮窗共存的临时让位偏移（沿吸附边、逻辑 px）：只影响本帧几何，绝不写进配置
+        self._avoid = Spring(0, 320, 0.9, 0.004)
+        self._avoid.snap(0.0)
+        self._avoid_streak = 0                     # 「应让位」连续确认次数：只按是否应让位递增，不因偏移抖动清零
+        self._avoid_acted = 0.0                    # 上次真正挪动的时刻（time.perf_counter）
+        self._avoid_moved_at = 0.0                 # 上次让位动作（含回位）的时刻：宽限期内不抢 z 序
+        self._avoid_verdict = None                 # 最近一次判定：None = 没遮挡 / "move" = 应让位 / "no_room" = 让不开
+        self._avoid_verdict_at = 0.0               # verdict 变为 "move" 的时刻：抑制自救有时限，避免遮挡物乱动时死锁
+        self._avoid_home_streak = 0                # 遮挡解除后连续确认（回位也要确认，避免一闪而过就挪）
+        self._rescue_t0 = 0.0                      # 上次「被覆盖自救」的时刻
+        self._rescue_raises: list[float] = []      # 最近 RESCUE_WINDOW_S 内实际抬升的时刻，用于停手判定
+        self._rescue_hold = 0.0
         self.neck_edge: str | None = self.edge
         self.neck_s = Spring(1, 520, 1.0, 0.01)
         self.drips: list[dict] = []
@@ -300,6 +327,8 @@ class Island(QtWidgets.QWidget):
         self._bd_fade_t0 = 0.0
         self._shell_msg = 0
         self._dirty = QtCore.QRect()
+        self._geom_errs: set = set()              # 已提示过的几何异常（类型 + 出错行），避免每帧刷屏
+        self._probe_errs: set = set()             # 已提示过的 z 序探测异常（同上），避免功能静默失效又刷屏
 
         # ---- 展开内容 ----
         self.content = QtWidgets.QWidget(self)
@@ -330,6 +359,7 @@ class Island(QtWidgets.QWidget):
         self.timer.timeout.connect(self._tick)
         self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
         self.topmost_timer = QtCore.QTimer(self, interval=500, timeout=self._ensure_topmost)
+        self._avoid_timer = QtCore.QTimer(self, interval=AVOID_INTERVAL_MS, timeout=self._check_avoidance)
         self._click_timer = QtCore.QTimer(self, singleShot=True, timeout=self._single_click)
         self._dbl_filter = _BlankDoubleClick(self)
         QtWidgets.QApplication.instance().installEventFilter(self._dbl_filter)
@@ -345,7 +375,44 @@ class Island(QtWidgets.QWidget):
         return screens[i] if 0 <= i < len(screens) else QtGui.QGuiApplication.primaryScreen()
 
     def _avail(self) -> QtCore.QRectF:
-        return QtCore.QRectF(self.scr.availableGeometry())
+        """吸附用的矩形：默认是工作区（扣掉任务栏）；全屏贴边时只把"吸附边"那条线插值到物理屏幕边缘。
+
+        只动吸附边这一条线，与它垂直的那个轴保持工作区值：否则任务栏与吸附边垂直时（例如底部任务栏 +
+        吸附左 / 右边）沿边位置会跟着莫名平移，而那种组合本来就不存在"悬空"问题。
+        QRectF 的 bottom() / right() 是 y + h / x + w，与 _line() 的 +1 约定配套（不要换成 QRect 语义）。
+        """
+        work = QtCore.QRectF(self.scr.availableGeometry())
+        h = clamp(self.hug.x, 0.0, 1.0)
+        if h <= 0.001:
+            return work
+        geo = QtCore.QRectF(self.scr.geometry())
+        x, y, w, hh = work.x(), work.y(), work.width(), work.height()
+        e = self.edge
+        if e == "top":
+            t = lerp(work.top(), geo.top(), h)
+            y, hh = t, work.bottom() - t
+        elif e == "bottom":
+            hh = lerp(work.bottom(), geo.bottom(), h) - work.top()
+        elif e == "left":
+            lf = lerp(work.left(), geo.left(), h)
+            x, w = lf, work.right() - lf
+        else:  # right
+            w = lerp(work.right(), geo.right(), h) - work.left()
+        return QtCore.QRectF(x, y, w, hh)
+
+    def set_edge_flush(self, on: bool):
+        """任务栏被全屏窗口盖住时，把吸附线从工作区边缘挪到物理屏幕边缘；首次判定直接到位，之后用弹簧过渡。"""
+        target = 1.0 if on else 0.0
+        first = not self._hug_ready
+        self._hug_ready = True             # 第一次调用无论目标变不变都算"已就绪"，否则第一次真要贴边会被误当成 snap
+        if abs(self.hug.target - target) < 1e-3:
+            return
+        if first:
+            self.hug.snap(target)
+            self._update_geometry()        # 首拍直接到位：先按工作区画一帧再跳过去会闪一下
+        else:
+            self.hug.to(target, 320, 0.9)
+        self._kick()
 
     def _line(self, edge: str, R: QtCore.QRectF | None = None) -> float:
         R = R or self._avail()
@@ -359,12 +426,17 @@ class Island(QtWidgets.QWidget):
         half = h / 2 + FILLET + EDGE_MARGIN
         return R.top() + half, R.bottom() + 1 - half
 
-    def _anchor_along(self, w: float, h: float) -> float:
+    def _anchor_along(self, w: float, h: float, offset: float = 0.0) -> float:
+        """配置锚点在吸附边上的坐标；offset = 临时让位偏移（与其他置顶悬浮窗共存用）。
+
+        偏移加在 clamp **之前**：让位后的位置同样受 _along_range 约束，不会被挤出屏幕。
+        """
         R = self._avail()
         if self.edge in ("top", "bottom"):
             a = R.left() + self.pos_frac * R.width()
         else:
             a = R.top() + self.pos_frac * R.height()
+        a += offset
         lo, hi = self._along_range(self.edge, w, h)
         return clamp(a, lo, hi) if lo <= hi else (lo + hi) / 2
 
@@ -564,6 +636,14 @@ class Island(QtWidgets.QWidget):
         self.sw.to(cw, 300, 0.55)
         self.sh.to(ch, 300, 0.55)
         self.mode = "drag"
+        # 拖动期间几何只跟鼠标走；落点会成为新的配置锚点，旧的让位偏移不再适用，先归零，
+        # 免得松手吸附后本体按旧偏移从落点偏出去一大截（下一拍避让检测会重新算）。
+        self._avoid.snap(0.0)
+        self._avoid_streak = 0
+        self._avoid_home_streak = 0
+        self._avoid_verdict = None
+        self._avoid_verdict_at = 0.0
+        self._avoid_moved_at = 0.0
         self.fx.snap(c.x())
         self.fy.snap(c.y())
         self.drag_off = c - gpos
@@ -590,6 +670,8 @@ class Island(QtWidgets.QWidget):
         weights = {"top": 1.0, "bottom": 1.0, "left": 1.35, "right": 1.35}
         edge = min(gaps, key=lambda k: gaps[k] * weights[k])
         self.edge = edge
+        # 新边可能正是全屏贴边的那条：按换边后的线重算这一边的 gap，否则 snap 会按旧线起跳出现瞬跳
+        gaps[edge] = self._gap_to(edge, body, self._line(edge))
         horiz = edge in ("top", "bottom")
         along0 = c.x() if horiz else c.y()
         v_along = self.fx.v if horiz else self.fy.v
@@ -631,7 +713,7 @@ class Island(QtWidgets.QWidget):
             return True
         if self.mode != "anchored" or self.drips or self._bd_prev is not None:
             return True
-        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s):
+        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.hug, self._avoid):
             if not s.rest:
                 return True
         if not self.expanded and not self._fs_hidden:
@@ -672,7 +754,7 @@ class Island(QtWidgets.QWidget):
                 self.veil.show()
                 self.veil.raise_()
 
-        for s in (self.sw, self.sh, self.fx, self.fy, self.along, self.gap, self.neck_s,
+        for s in (self.sw, self.sh, self.fx, self.fy, self.along, self.gap, self.hug, self._avoid, self.neck_s,
                   self.content_a, self.compact_a, self.poke):
             s.step(dt)
         if abs(self.poke.x) > 0.01 or self.poke.target:
@@ -733,7 +815,12 @@ class Island(QtWidgets.QWidget):
                     self.veil.setGeometry(self.content.geometry())
                 self.veil.update()
 
-        self._update_geometry()
+        # 单帧几何异常（例如形变参数越界）只跳过这一帧，绝不能让 16ms 主循环抛出去：
+        # 抛出去会让动画卡在半途、每帧反复重绘，用户看到的是残缺 + 闪烁。
+        try:
+            self._update_geometry()
+        except Exception as e:  # noqa: BLE001
+            self._log_geometry_error(e)
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
             self.timer.setInterval(16)
@@ -772,7 +859,7 @@ class Island(QtWidgets.QWidget):
                     h, w = h * (1 - 0.16 * pk), w * (1 + 0.05 * pk)
                 else:
                     w, h = w * (1 - 0.16 * pk), h * (1 + 0.05 * pk)
-            a = self._anchor_along(w, h)
+            a = self._anchor_along(w, h, self._avoid.x)   # 加上与其他置顶悬浮窗共存的临时让位偏移
             c = self._center_on_edge(self.edge, a, 0, w, h)
             self.neck_edge = self.edge
         elif self.mode == "snap":
@@ -821,10 +908,11 @@ class Island(QtWidgets.QWidget):
             R = self._avail()
             line = self._line(self.edge)
             if self.edge in ("top", "bottom"):
-                a = R.left() + self.pos_frac * R.width()
+                # 窗口与本体一起平移：只挪本体的话，让位后本体在窗口里偏出去，会被窗口 / 屏幕裁掉
+                a = R.left() + self.pos_frac * R.width() + self._avoid.x
                 cx_, cy_ = a, (line - 4 + WIN_H / 2) if self.edge == "top" else (line + 4 - WIN_H / 2)
             else:
-                a = R.top() + self.pos_frac * R.height()
+                a = R.top() + self.pos_frac * R.height() + self._avoid.x
                 cx_, cy_ = ((line - 4 + WIN_W / 2) if self.edge == "left" else (line + 4 - WIN_W / 2)), a
             wx = int(clamp(round(cx_ - WIN_W / 2), sg.left(), sg.right() + 1 - WIN_W))
             wy = int(clamp(round(cy_ - WIN_H / 2), sg.top(), sg.bottom() + 1 - WIN_H))
@@ -965,7 +1053,7 @@ class Island(QtWidgets.QWidget):
     def _content_rect(self, tw, th, lbody: QtCore.QRectF | None = None) -> QtCore.QRect:
         """内容区：贴着吸附边、沿边居中（窗口坐标）。"""
         if lbody is None:
-            c = self._center_on_edge(self.edge, self._anchor_along(tw, th), 0, tw, th) - QtCore.QPointF(self._win_origin)
+            c = self._center_on_edge(self.edge, self._anchor_along(tw, th, self._avoid.x), 0, tw, th) - QtCore.QPointF(self._win_origin)
             return QtCore.QRect(round(c.x() - tw / 2), round(c.y() - th / 2), round(tw), round(th))
         cr = QtCore.QRect(round(lbody.center().x() - tw / 2), round(lbody.top()), round(tw), round(th))
         if self.edge == "bottom" and self.mode == "anchored":
@@ -991,17 +1079,20 @@ class Island(QtWidgets.QWidget):
             lay.addWidget(self.stack, 1)
 
     def _request_backdrop(self):
-        moving = self.mode != "anchored" or not (self.sw.rest and self.sh.rest)
+        # 让位过渡期间窗口在动：按"移动中"取背景（40fps），否则会按静止的 8fps 采到错位的背景
+        moving = (self.mode != "anchored" or not (self.sw.rest and self.sh.rest)
+                  or not self._avoid.rest)
         if self.mode == "anchored":
             tw, th = self.target_size()
-            tc = self._center_on_edge(self.edge, self._anchor_along(tw, th), 0, tw, th)
+            # 目标区域要跟着让位偏移走：否则让位后毛玻璃还在按配置位置采样，形体会缺一块背景
+            tc = self._center_on_edge(self.edge, self._anchor_along(tw, th, self._avoid.x), 0, tw, th)
             g = QtCore.QRectF(tc.x() - tw / 2, tc.y() - th / 2, tw, th).toAlignedRect()
             if not self.expanded:
                 # 收起时也预先截取展开尺寸的背景：打开的第一帧就有正确的玻璃，不会闪
                 ew, eh = self.expanded_size()
-                ec = self._center_on_edge(self.edge, self._anchor_along(ew, eh), 0, ew, eh)
+                ec = self._center_on_edge(self.edge, self._anchor_along(ew, eh, self._avoid.x), 0, ew, eh)
                 g = g.united(QtCore.QRectF(ec.x() - ew / 2, ec.y() - eh / 2, ew, eh).toAlignedRect())
-            if not (self.sw.rest and self.sh.rest):
+            if not (self.sw.rest and self.sh.rest) or not self._avoid.rest:
                 g = g.united(self.body.toAlignedRect().translated(self._win_origin))
             pad = 40                      # 覆盖两侧表面张力圆角
         else:
@@ -1385,13 +1476,213 @@ class Island(QtWidgets.QWidget):
             self._set_topmost(True)
 
     def _ensure_topmost(self):
-        """系统或别的程序偶尔会改掉置顶状态：定时校正，避免只有点击后才回到前面。"""
+        """系统或别的程序偶尔会改掉置顶状态：定时校正，避免只有点击后才回到前面。
+        """
         if not self.isVisible():
             return
-        hwnd = int(self.winId())
-        actual = bool(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
-        if actual != self.keep_on_top():
-            self._set_topmost(self.keep_on_top())
+        try:
+            hwnd = int(self.winId())
+            actual = bool(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            if actual != self.keep_on_top():
+                self._set_topmost(self.keep_on_top())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._rescue_topmost()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------------- 与其他置顶悬浮窗共存 ----------------
+    def avoid_other_islands(self) -> bool:
+        """与其他置顶悬浮窗共存：被挡住时沿吸附边让位、被压在下面时重新置顶；关闭后完全不动。"""
+        return bool(cfg.get("island.avoid_other_islands", True))
+
+    def _avoid_band(self) -> QtCore.QRectF:
+        """不能让别人压住的区域：当前本体 + 展开目标尺寸下本体的并集（全局逻辑坐标）。
+        """
+        cur = self.body.translated(self._win_origin)
+        ew, eh = self.expanded_size()
+        c = self._center_on_edge(self.edge, self._anchor_along(ew, eh), 0, ew, eh)
+        wide = QtCore.QRectF(c.x() - ew / 2, c.y() - eh / 2, ew, eh)
+        return cur.united(wide)
+
+    def _foreign_along_intervals(self, band: QtCore.QRectF) -> list[tuple[float, float]]:
+        """band 里被其他置顶悬浮窗挡住的部分，投影成吸附边方向上的区间（逻辑 px）。
+        """
+        g = self.scr.geometry()
+        dpr = float(self.scr.devicePixelRatio() or 1.0)
+        ox, oy = float(g.x()), float(g.y())
+        band_phys = to_physical(band.left(), band.top(), band.width(), band.height(), ox, oy, dpr)
+        rects = foreign_topmost_blockers(int(self.winId()), os.getpid(), band_phys)
+        horiz = self.edge in ("top", "bottom")
+        out: list[tuple[float, float]] = []
+        for l, t, w, h in rects:
+            lx, ly, lw, lh = to_logical(l, t, w, h, ox, oy, dpr)
+            out.append((lx, lx + lw) if horiz else (ly, ly + lh))
+        return out
+
+    def _free_along_center(self, w: float, h: float, blocked, preferred: float) -> float | None:
+        """按给定本体尺寸沿吸附边找一个能放下本体的空档中心（逻辑 px）。"""
+        lo, hi = self._along_range(self.edge, w, h)
+        need = (w if self.edge in ("top", "bottom") else h) + 2 * EDGE_MARGIN + AVOID_GAP
+        return nearest_free_center(lo, hi, need, preferred, blocked)
+
+    def _avoid_offset(self, blocked) -> float | None:
+        """需要沿吸附边让开的偏移：没有遮挡返回 0，找不到能容纳本体的空位返回 None。"""
+        if not blocked:
+            return 0.0
+        R = self._avail()
+        horiz = self.edge in ("top", "bottom")
+        # 配置里的锚点中心：不先 clamp，偏移量按"配置位置 -> 目标空位"算
+        # （真正的 clamp 在 _anchor_along() 里，落地位置不会出屏幕）
+        preferred = (R.left() + self.pos_frac * R.width()) if horiz else (R.top() + self.pos_frac * R.height())
+        ew, eh = self.expanded_size()
+        center = self._free_along_center(ew, eh, blocked, preferred)
+        if center is None:
+            # 展开态放不下就退一步：按收起态沿边尺寸再找一次
+            cw, ch = self.compact.size_hint(vertical=not horiz)
+            center = self._free_along_center(cw, ch, blocked, preferred)
+        if center is None:
+            return None
+        return center - preferred
+
+    def _check_avoidance(self):
+        """每 1.2 秒判断一次：本体（含展开目标尺寸）是否被别的置顶悬浮窗压住，压住就沿吸附边让位。
+        """
+        try:
+            now = time.perf_counter()
+            if not self.avoid_other_islands():
+                self._avoid_verdict = None
+                self._avoid_verdict_at = 0.0
+                if abs(self._avoid.target) > 0.01 or abs(self._avoid.x) > 0.01:
+                    self._avoid.to(0.0, 320, 0.9)
+                    self._avoid_moved_at = now
+                    self._kick()
+                self._avoid_streak = 0
+                self._avoid_home_streak = 0
+                return
+            if not self.isVisible() or self._fs_hidden or self.mode != "anchored":
+                self._avoid_verdict = None
+                self._avoid_verdict_at = 0.0
+                return                     # 拖动 / 吸附动画期间不跟用户抢位置
+            blocked = self._foreign_along_intervals(self._avoid_band())
+            body_blocked = self._current_body_blocked(blocked)
+            target = self._avoid_offset(blocked)
+            if target is None:
+                # 沿边实在没有能放下的空位：先记下"让不开"，交给 _rescue_topmost() 兜底
+                self._mark_avoid_verdict("no_room", now)
+                self._rescue_topmost()
+                target = 0.0
+            else:
+                # 有遮挡但配置位置本来就放得下（目标偏移≈0）不算"应让位"，避免误挡自救
+                self._mark_avoid_verdict("move" if (blocked and abs(target) > 0.5) else None, now)
+            want_move = abs(target) > 0.5
+            if want_move:
+                # 「应让位」连续次数只按这个布尔递增：遮挡物一直在动、目标偏移每拍变几十像素也不会清零
+                self._avoid_home_streak = 0
+                self._avoid_streak += 1
+                # 当前本体真的被压住：第一拍确认就动，尽量缩短"岛不见了"的时间；
+                # 只是展开目标区域被占：仍连续确认 AVOID_CONFIRM 次，避免对方一闪而过就挪岛。
+                need = 1 if body_blocked else AVOID_CONFIRM
+                ready = self._avoid_streak >= need
+            else:
+                self._avoid_streak = 0
+                self._avoid_home_streak += 1          # 回位同样要连续确认，避免遮挡一闪而过就来回挪
+                ready = self._avoid_home_streak >= AVOID_CONFIRM
+            if not ready:
+                return
+            # 目标偏移用容差比较：已经在目标附近（或已到位）就不因 1~2px 抖动重复挪
+            if abs(target - self._avoid.target) < AVOID_BUCKET:
+                return
+            if (now - self._avoid_acted) * 1000.0 < AVOID_ACT_MS:
+                return
+            self._avoid_acted = now
+            self._avoid_moved_at = now           # 让位动作后给 3s 宽限，期间不抢 z 序（避免横跳）
+            old = self._avoid.target
+            self._avoid.to(target, 320, 0.9)
+            self._kick()
+            # 只在状态切换时打一行，不每拍刷屏
+            if abs(target) >= 0.5 and abs(old) < 0.5:
+                print(f"[compat] 检测到其他置顶窗口，灵动岛沿边让位 {target:+.0f}px")
+            elif abs(target) < 0.5:
+                print("[compat] 遮挡已解除，灵动岛回到配置位置")
+        except Exception as e:  # noqa: BLE001
+            # 探测 / 换算出问题就当没遮挡，但不能静默失效：同类异常只提示一次，不影响主循环
+            self._avoid_verdict = None
+            self._avoid_verdict_at = 0.0
+            self._log_avoid_error(e)
+
+    def _mark_avoid_verdict(self, verdict: str | None, now: float):
+        """记录判定，并记下 "move" 的起始时刻：抑制自救只持续 AVOID_VERDICT_TTL_S。
+        """
+        if verdict != self._avoid_verdict:
+            self._avoid_verdict = verdict
+            self._avoid_verdict_at = now if verdict else 0.0
+
+    def _current_body_blocked(self, blocked) -> bool:
+        """当前本体（不是展开目标）是否真的被外窗口压住。
+        """
+        if not blocked:
+            return False
+        b = self.body.translated(self._win_origin)
+        if self.edge in ("top", "bottom"):
+            lo, hi = b.left(), b.right()
+        else:
+            lo, hi = b.top(), b.bottom()
+        for a, e in blocked:
+            if min(hi, e) > max(lo, a):
+                return True
+        return False
+
+    def _rescue_topmost(self):
+        """被其他置顶悬浮窗压在下面时重新抬头（**兜底手段**）。
+        """
+        if not self.keep_on_top() or not self.avoid_other_islands() or not self.isVisible():
+            return
+        now = time.perf_counter()
+        if (self._avoid_verdict == "move"
+                and now - self._avoid_verdict_at <= AVOID_VERDICT_TTL_S):
+            return                      # 让位优先，但只压住自救这么一小段时间（见上面的死区说明）
+        if not self._avoid.rest or now - self._avoid_moved_at < AVOID_GRACE_S:
+            return                      # 让位动画 / 回位动画还没落稳，抬回去会横跳
+        if now < self._rescue_hold or now - self._rescue_t0 < RESCUE_INTERVAL_S:
+            return
+        self._rescue_t0 = now
+        band = self.body.translated(self._win_origin)
+        if not self._foreign_along_intervals(band):
+            self._rescue_raises.clear()          # 对方让开了：窗口内的抬升记录自然重置
+            return
+        # 统计窗口内实际抬升次数：达到 RESCUE_TRIES 就停手一段时间，避免两个程序无限对抬
+        self._rescue_raises = [t for t in self._rescue_raises if now - t <= RESCUE_WINDOW_S]
+        self._set_topmost(True)
+        self._rescue_raises.append(now)
+        if len(self._rescue_raises) >= RESCUE_TRIES:
+            self._rescue_raises.clear()
+            self._rescue_hold = now + RESCUE_HOLD_S
+
+    def _log_avoid_error(self, e: BaseException):
+        """z 序探测 / 坐标换算异常：同类（异常类型 + 出错行）只提示一次，避免功能静默失效又刷屏。"""
+        tb = e.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        where = f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else "?"
+        key = (type(e).__name__, where)
+        if key in self._probe_errs:
+            return
+        self._probe_errs.add(key)
+        print(f"[compat] 探测置顶窗口失败，暂时按无遮挡处理：{type(e).__name__}: {e}（{where}；同类只提示一次）")
+
+    def _log_geometry_error(self, e: BaseException):
+        """单帧几何异常：跳过这一帧继续跑，同类（异常类型 + 出错行）只提示一次，避免每帧刷屏。"""
+        tb = e.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        where = f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}" if tb else "?"
+        key = (type(e).__name__, where)
+        if key in self._geom_errs:
+            return
+        self._geom_errs.add(key)
+        print(f"[几何] 忽略一帧几何异常：{type(e).__name__}: {e}（{where}；同类只提示一次）")
 
     def capture_visible(self) -> bool:
         return not bool(cfg.get("island.exclude_from_capture", False))
@@ -1428,6 +1719,13 @@ class Island(QtWidgets.QWidget):
         self.pos_frac = pos
         self.neck_edge = edge
         self.mode = "anchored"
+        # 换边 / 换屏 / 改位置后，旧吸附边上的让位偏移不再适用：先归零，下一拍避让检测重新算
+        self._avoid.snap(0.0)
+        self._avoid_streak = 0
+        self._avoid_home_streak = 0
+        self._avoid_verdict = None
+        self._avoid_verdict_at = 0.0
+        self._avoid_moved_at = 0.0
         self._pending_expand = False   # 改吸附边 / 位置时，作废排队中的单击展开
         self._place_nav()
         self._kick()
@@ -1524,6 +1822,9 @@ class Island(QtWidgets.QWidget):
         # 重新显示（例如全屏隐藏后）时恢复置顶；关闭置顶设置时不使用 WindowStaysOnTopHint，避免 Qt 自动加回来
         self._set_topmost(self.keep_on_top())
         self.topmost_timer.start()
+        self._avoid_timer.start()
+        # 启动 / 重新显示后尽快判定一次：否则要等 1.2s 的定时器，中间先被自救抬一次再让位就抖一下
+        QtCore.QTimer.singleShot(300, self._check_avoidance)
         if self.pinned():
             QtCore.QTimer.singleShot(600, self.expand)
         self.poll.start()
@@ -1581,6 +1882,7 @@ class Island(QtWidgets.QWidget):
             pass
         self.backdrop.stop()
         self.topmost_timer.stop()
+        self._avoid_timer.stop()
         self._rhook.remove()
         cfg.save()
         super().closeEvent(e)

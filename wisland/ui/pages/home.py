@@ -665,6 +665,8 @@ class AppTile(Hoverable):
 
     def set_count(self, n: int, last: str = ""):
         self.count, self.last = n, last
+        if self.kind == "wechat":
+            self.setAccessibleName(f"{self.name}，{n} 条未读")
         self.update()
 
     def paintEvent(self, e):
@@ -691,10 +693,19 @@ class AppTile(Hoverable):
         p.setFont(ui_font(13, W.DemiBold))
         p.setPen(theme.text())
         p.drawText(QtCore.QRectF(cr.right() + 8, cr.y(), 120, 30), Qt.AlignmentFlag.AlignVCenter, self.name)
-        p.setFont(ui_font(22, W.Bold, num=True))
+        count_rect = QtCore.QRectF(r.x() + 14, r.y() + 46, r.width() - 28, 30)
         p.setPen(col if self.count else theme.text3())
-        p.drawText(QtCore.QRectF(r.x() + 14, r.y() + 46, r.width() - 28, 30), Qt.AlignmentFlag.AlignVCenter,
-                   str(self.count) if self.count else "0")
+        if self.kind == "wechat":
+            text = f"{self.count} 条未读"
+            p.setFont(ui_font(14, W.DemiBold))
+            if QtGui.QFontMetrics(p.font()).horizontalAdvance(text) > count_rect.width():
+                p.setFont(ui_font(11, W.DemiBold))
+            text = QtGui.QFontMetrics(p.font()).elidedText(
+                text, Qt.TextElideMode.ElideRight, int(count_rect.width()))
+            p.drawText(count_rect, Qt.AlignmentFlag.AlignVCenter, text)
+            return
+        p.setFont(ui_font(22, W.Bold, num=True))
+        p.drawText(count_rect, Qt.AlignmentFlag.AlignVCenter, str(self.count))
         p.setFont(ui_font(11))
         p.setPen(theme.text3())
         p.drawText(QtCore.QRectF(r.x() + 14, r.y() + 46, r.width() - 26, 30),
@@ -735,7 +746,9 @@ class HistoryList(QtWidgets.QWidget, Themed):
             p.setPen(theme.text())
             p.drawText(QtCore.QRectF(24, y, 80, 30), Qt.AlignmentFlag.AlignVCenter, r.get("name", ""))
             body = r.get("body")
-            if body:
+            if kind == "wechat" and "unread" in r:
+                desc = f"{r['unread']} 条未读"
+            elif body:
                 desc = f"{r['sender']}：{body}" if r.get("sender") else body
             elif kind == "mail":
                 desc = "新邮件"

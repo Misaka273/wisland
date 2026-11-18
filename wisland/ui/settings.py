@@ -33,6 +33,9 @@ from .. import (APP_NAME, APP_NAME_CN, APP_TAGLINE, AUTHOR_NAME, AUTHOR_URL,
 from ..core.bg import run_bg, ui as bg_ui
 from ..core.config import CONFIG_PATH, DATA_DIR, DEFAULTS, ROOT, cfg, expand
 from ..services import packaged_update, updater
+from ..services.translate_headers import validate_extra_headers
+from ..services.translate_platforms import PROVIDERS, list_platforms
+from ..services.translate_protocol import PROTOCOLS
 from .brand import asset_path
 from .popup import POPUP_POSITIONS
 from .theme import G, THEME_NAMES, W, icon_font, theme, ui_font
@@ -65,7 +68,7 @@ PAGES = [
     ("notify", "消息与邮件", G.MESSAGE),
     ("stocks", "股票", G.STOCK),
     ("weather", "天气", G.CLOUD),
-    ("translate", "翻译与单词本", G.TRANSLATE),
+    ("translate", "翻译", G.TRANSLATE),
     ("live", "实时字幕", G.LIVE),
     ("launcher", "剪贴板与启动器", G.CLIP),
     ("system", "系统与控制", G.SLIDERS),
@@ -3321,7 +3324,7 @@ class SettingsWindow(QtWidgets.QWidget):
             "notify": "消息页显示的模块、提醒正文、桌面弹窗，以及邮件未读检查。",
             "stocks": "自选股、行情刷新间隔与涨跌幅提醒。",
             "weather": "天气数据源、默认城市与多城市列表。",
-            "translate": "DeepSeek 翻译 Key，以及查词后加入 Anki 的方式。",
+            "translate": "文本翻译的目标语言，以及翻译与实时字幕共用的平台和模型。",
             "live": "系统声音 → 日语识别 → 中文翻译的实时字幕参数。修改后重新开启实时字幕生效。",
             "launcher": "剪贴板保留条数与主页底部的应用启动器。",
             "system": "Clash Verge 与亮度控制（Twinkle）的本地路径。",
@@ -3604,6 +3607,12 @@ class SettingsWindow(QtWidgets.QWidget):
         f._bind(row, ctrl, "island.screen", ctrl.value, ctrl.set_value, 0)
         f.switch("island.keep_on_top", "开启保持置顶",
                  "开启后灵动岛始终显示在其他应用窗口前面，悬停展开时也不会被盖住；关闭后可以被其他窗口盖住。")
+        f.switch("island.hug_fullscreen", "全屏时贴到屏幕边缘",
+                 "检测到游戏 / 全屏视频时任务栏被遮住，灵动岛会贴住屏幕物理边缘，不再留下任务栏那么高一截空隙；"
+                 "全屏结束后自动滑回原位。")
+        f.switch("island.avoid_other_islands", "与其他灵动岛共存",
+                 "被其他置顶悬浮窗（如另一个灵动岛）挡住时，会在一秒内沿屏幕边自动让到最近的空位；对方退开后自动回到原位。"
+                 "沿边完全没有空位、或遮挡物持续移动时会重新置顶自救（10 秒内最多 3 次），避免被一直压在下面。")
 
         f.section("主题与效果")
         f.choice("island.theme", "主题", "跟随背景自动切换，或固定一套配色。",
@@ -3781,22 +3790,213 @@ class SettingsWindow(QtWidgets.QWidget):
 
     # ================================================================ 页：翻译
     def _page_translate(self, f: Form):
-        f.section("DeepSeek 翻译")
-        f.text("translate.api_key", "API Key", "翻译与实时字幕的中文翻译都使用它。", secret=True, width=250)
-        f.text("translate.base_url", "接口地址", "一般不用改；兼容 OpenAI 协议的服务也可以填。",
-               placeholder="https://api.deepseek.com", width=250, validate=_url_problem)
-        f.text("translate.model", "模型", "例如 deepseek-flash。", placeholder="deepseek-flash", width=200)
-        f.path("translate.import_from", "从其他配置读取 Key",
-               "可选：另一个程序的 config.json，启动时从它的 translate.api_key 读取。", kind="file")
-        f.section("单词本 / Anki")
-        f.text("learn.deck", "Anki 牌组", "加入单词本后推送到这个牌组。", placeholder="日语::生词", width=200)
-        f.text("learn.ankiconnect_url", "AnkiConnect 地址",
-               "留空 = 本机 127.0.0.1:8765；AnkiDroid 填「手机IP:8765」。",
-               placeholder="127.0.0.1:8765", width=220)
-        f.switch("learn.auto_sync", "自动同步到 Anki", "加词后自动推送；Anki 没开时静默跳过。")
-        f.switch("learn.screenshot", "截图作为卡片配图", "从播放器窗口截一张画面存进卡片。")
-        f.text("learn.player_title", "播放器窗口标题", "截图时用来定位播放器窗口，例如 Kazumi。",
-               width=220)
+        f.section("文本翻译")
+        f.text("translate.target_language", "目标语言",
+               "自动识别原文语言。可填写英语、繁体中文等语言名称，留空使用简体中文。",
+               placeholder=default_of("translate.target_language"), width=200)
+
+        custom_id = object()
+        manual_model = object()
+        selected_platform = str(cfg.get("translate.platform") or "").strip()
+        cur_model = str(cfg.get("translate.platform_model") or "").strip()
+        scanning = True
+        platforms = {item["id"]: item for item in list_platforms(include_local=False, include_keys=False)}
+
+        def platform_options() -> list[tuple]:
+            opts = [("", "未选择（沿用旧配置）"), (custom_id, "自定义接口")]
+            for item in platforms.values():
+                label = item["label"]
+                if not item.get("available", True):
+                    label += "（不可用）"
+                opts.append((item["id"], label))
+            if selected_platform and selected_platform not in platforms:
+                label = "正在读取已保存的平台…" if scanning else "已保存的平台（未找到）"
+                opts.append((selected_platform, label))
+            return opts
+
+        sec_platform = f.section("平台与模型")
+        initial_platform = custom_id if cfg.get("translate.custom_enabled") else selected_platform
+        plat_sel = Select(platform_options(), initial_platform, 270)
+        plat_row = f._add_row(Row("平台", "选择翻译与实时字幕使用的模型平台。", plat_sel))
+        model_sel = Select([], "", 240)
+        model_row = f._add_row(Row("模型", "选择平台的模型，或手动填写模型 ID。", model_sel))
+        model_input = Input("", "填写模型 ID", width=240)
+        model_input_row = f._add_row(Row("模型 ID", "填写接口服务接受的模型标识。", model_input))
+
+        region_sel = f.choice("translate.region", "接口区域", "只影响有国内站和国际站的平台。",
+                              [("cn", "国内站"), ("global", "国际站")], width=150)
+        region_row = f.rows[-1]
+
+        builtin_keys = {}
+        for p in PROVIDERS:
+            f.text(f"translate.keys.{p['id']}", "API Key", "用于当前平台，保存在 wisland 的本机配置中。",
+                   secret=True, width=250)
+            builtin_keys[f"builtin:{p['id']}"] = f.rows[-1]
+
+        platform_info = TLabel("", 11.5, W.Normal, "hint", wrap=True)
+        platform_info.setTextFormat(Qt.TextFormat.PlainText)
+        platform_info.setContentsMargins(10, 2, 10, 8)
+        sec_platform.add(platform_info)
+        scan_btn = Button("读取本机配置")
+        scan_row = f._add_row(Row("本机模型平台", "读取已保存的模型配置，按平台名称加入上方菜单。", scan_btn))
+
+        def is_custom() -> bool:
+            return plat_sel.value() is custom_id
+
+        sec_custom = f.section("自定义接口")
+        protocol_sel = f.choice("translate.custom_protocol", "接口协议", "按服务提供的协议选择。",
+                                list(PROTOCOLS.items()), width=250)
+        f.choice("translate.custom_auth", "鉴权方式", "按 Anthropic 兼容服务的要求选择 API Key 的发送方式。",
+                 [("x-api-key", "x-api-key"), ("bearer", "Authorization: Bearer")], width=250)
+        auth_row = f.rows[-1]
+
+        def sync_auth_row():
+            auth_row.setVisible(protocol_sel.value() == "anthropic")
+
+        protocol_sel.changed.connect(sync_auth_row)
+        f.text("translate.base_url", "接口地址", "填写服务的 API 基础地址。",
+               placeholder="https://api.deepseek.com", width=250,
+               validate=lambda v: _url_problem(v) if is_custom() else None)
+        f.text("translate.api_key", "API Key", "用于此接口，保存在 wisland 的本机配置中。",
+               secret=True, width=250)
+        f.text("translate.model", "模型", "填写服务提供的模型 ID。", placeholder="deepseek-flash", width=250)
+        f.path("translate.import_from", "从 wisland 配置读取 Key",
+               "可选：从另一份 wisland 配置的 translate.api_key 读取。", kind="file")
+
+        def header_rows(headers):
+            return [{"name": name, "value": value} for name, value in headers.items()] if isinstance(headers, dict) else []
+
+        headers_editor = RecordEditor(
+            header_rows(cfg.get("translate.custom_headers")),
+            [{"key": "name", "placeholder": "请求头名称", "width": 200},
+             {"key": "value", "kind": "secret", "placeholder": "请求头值"}],
+            {"name": "", "value": ""}, add_label="添加请求头")
+
+        def header_mapping():
+            return {item["name"]: item["value"] for item in headers_editor.value()}
+
+        def validate_headers(headers):
+            if not is_custom():
+                return None
+            if len(headers) != len(headers_editor.value()):
+                return "自定义请求头的名称不能重复"
+            return validate_extra_headers(headers)
+
+        f.custom("translate.custom_headers", "附加请求头",
+                 "按接口文档填写，例如 Anthropic 的 anthropic-workspace-id。值保存在本机配置中。",
+                 headers_editor, getter=header_mapping,
+                 setter=lambda headers: headers_editor.set_value(header_rows(headers)), validate=validate_headers)
+
+        def model_value() -> str:
+            value = model_sel.value()
+            return model_input.value() if value is manual_model else value
+
+        def sync_model_input():
+            model_input_row.setVisible(not is_custom() and bool(selected_platform)
+                                       and model_sel.value() is manual_model)
+
+        def set_model(model: str, force_manual: bool = False):
+            models = platforms.get(selected_platform, {}).get("models", [])
+            default_label = f"自动（{models[0]}）" if models else "没有默认模型"
+            model_sel.options = [("", default_label)] + [(m, m) for m in models]
+            model_sel.options.append((manual_model, "手动填写模型 ID"))
+            use_manual = force_manual or bool(model and model not in models)
+            model_sel.set_value(manual_model if use_manual else model)
+            entered_model = model if use_manual else ""
+            if model_input.value() != entered_model:
+                model_input.set_value(entered_model)
+            sync_model_input()
+
+        def sync_selection(keep: str, force_manual: bool = False):
+            plat_sel.options = platform_options()
+            plat_sel.update()
+            sec_custom.setVisible(is_custom())
+            sync_auth_row()
+            active_id = "" if is_custom() else selected_platform
+            entry = platforms.get(active_id, {})
+            kind = entry.get("kind")
+            model_row.setVisible(bool(active_id))
+            region_row.setVisible(kind in ("builtin", "local"))
+            for pid, row in builtin_keys.items():
+                row.setVisible(active_id == pid)
+
+            set_model(keep, force_manual)
+
+            info = ""
+            if kind in ("local", "import"):
+                protocol = PROTOCOLS.get(entry.get("protocol", "openai"), "")
+                if entry.get("available"):
+                    info = f"{protocol} · API Key 已从本机配置读取"
+                    address = entry.get("endpoint_url") or entry.get("base_url")
+                    if kind == "import" and address:
+                        info += f"\n接口地址 {address}"
+                else:
+                    info = entry.get("reason") or "本机平台配置不完整。"
+            elif active_id and not entry and not scanning:
+                info = "请重新读取本机配置，或选择另一个平台。"
+            platform_info.setText(info)
+            platform_info.setVisible(bool(info))
+
+        def set_custom(enabled: bool):
+            plat_sel.set_value(custom_id if enabled else selected_platform)
+            sync_selection(model_value(), model_sel.value() is manual_model)
+
+        def set_platform(platform: str):
+            nonlocal selected_platform
+            selected_platform = platform
+            if not is_custom():
+                plat_sel.set_value(platform)
+            sync_selection("")
+
+        def platform_changed():
+            if is_custom() or plat_sel.value() == selected_platform:
+                sync_selection(model_value(), model_sel.value() is manual_model)
+                return
+            set_platform(plat_sel.value())
+
+        plat_sel.changed.connect(platform_changed)
+        model_sel.changed.connect(sync_model_input)
+        model_sel.changed.connect(model_input_row.clear_error)
+        f._bind(plat_row, None, "translate.custom_enabled", is_custom, set_custom, False)
+        f._bind(plat_row, plat_sel, "translate.platform", lambda: selected_platform, set_platform, "")
+        f._bind(model_input_row, model_input, "translate.platform_model", model_value, set_model, "",
+                lambda v: "请填写模型 ID" if not is_custom() and selected_platform
+                and model_sel.value() is manual_model and not v else None)
+        model_sel.changed.connect(self._refresh_dirty)
+
+        def refresh_platforms(include_imported: bool = False):
+            nonlocal scanning
+            scanning = True
+            scan_btn.setEnabled(False)
+            scan_btn.set_text("正在读取…")
+            settings = {"translate": {"platform": selected_platform, "region": region_sel.value()}}
+
+            def finish(items: list[dict] | None):
+                nonlocal scanning
+                if self._closing or self._forms.get(f.key) is not f:
+                    return
+                scanning = False
+                scan_btn.setEnabled(True)
+                scan_btn.set_text("重新读取" if include_imported else "读取本机配置")
+                if items is not None:
+                    platforms.clear()
+                    platforms.update((item["id"], item) for item in items)
+                    if include_imported:
+                        local_count = sum(item.get("kind") in ("local", "import") and item["available"]
+                                          for item in items)
+                        scan_row.desc.setText(f"找到 {local_count} 个可用的本机平台，请在上方菜单中选择。" if local_count
+                                             else "未找到可用的本机平台，可选择「自定义接口」手动填写。")
+                else:
+                    scan_row.desc.setText("读取本机配置失败，请重试或选择「自定义接口」。")
+                keep = model_value()
+                sync_selection(keep, model_sel.value() is manual_model and not keep)
+
+            run_bg(lambda: list_platforms(settings, include_imported=include_imported, include_keys=False),
+                   on_done=finish, on_error=lambda _err: finish(None))
+
+        scan_btn.clicked.connect(lambda: refresh_platforms(include_imported=True))
+        sync_selection(cur_model)
+        refresh_platforms()
 
     # ================================================================ 页：实时字幕
     def _page_live(self, f: Form):
