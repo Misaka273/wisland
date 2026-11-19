@@ -133,6 +133,7 @@ class G:
     EYE_OFF = "\uED1A"
     SEARCH = "\uE721"
     LIVE = "\uE720"   # 麦克风
+    HEADPHONE = "\uE7F6"
     INFO = "\uE946"
     LINK = "\uE71B"
 

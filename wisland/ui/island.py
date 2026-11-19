@@ -1079,9 +1079,8 @@ class Island(QtWidgets.QWidget):
             lay.addWidget(self.stack, 1)
 
     def _request_backdrop(self):
-        # 让位过渡期间窗口在动：按"移动中"取背景（40fps），否则会按静止的 8fps 采到错位的背景
-        moving = (self.mode != "anchored" or not (self.sw.rest and self.sh.rest)
-                  or not self._avoid.rest)
+        # 只有真实位移才高频取背景；歌词 / 字幕的尺寸动画复用同一张背景，避免整窗反复切换截图状态。
+        moving = self.mode != "anchored" or not self._avoid.rest or not self.hug.rest
         if self.mode == "anchored":
             tw, th = self.target_size()
             # 目标区域要跟着让位偏移走：否则让位后毛玻璃还在按配置位置采样，形体会缺一块背景
@@ -1099,6 +1098,16 @@ class Island(QtWidgets.QWidget):
             g = self.path.boundingRect().toAlignedRect().translated(self._win_origin)
             pad = 90
         g = g.adjusted(-pad, -pad, pad, pad)
+        window = QtCore.QRect(self._win_origin, self.size())
+        if self.mode == "anchored":
+            # 沿吸附边预取整段窗口，长短文本与弹簧过冲都不会改变采样网格、触发紧急截图。
+            # 另一方向保留展开区域的采样深度，打开面板时仍已有毛玻璃背景。
+            if self.edge in ("top", "bottom"):
+                g.setLeft(window.left())
+                g.setRight(window.right())
+            else:
+                g.setTop(window.top())
+                g.setBottom(window.bottom())
         q = 16                            # 对齐网格：区域不随轮廓的细微变化而抖动
         x0, y0 = (g.left() // q) * q, (g.top() // q) * q
         x1, y1 = -((-(g.right() + 1)) // q) * q, -((-(g.bottom() + 1)) // q) * q
@@ -1110,9 +1119,11 @@ class Island(QtWidgets.QWidget):
             interval = 1 / (fps if self.expanded else min(fps, 3.0))   # 收起静止时身后画面变化不敏感
             if self.capture_visible():
                 # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
-                # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
+                # 让截图 / 录屏几乎总能拍到灵动岛（真实位移时仍高频刷新）
                 interval = 1 / (1.5 if self.expanded else 1.0)
-        need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self.scr.geometry())
+        # 窗口之外的形状本来不可见，不要因宽度过冲越界而每帧判定背景覆盖不足。
+        need = (self.path.boundingRect().toAlignedRect().translated(self._win_origin)
+                .intersected(window).intersected(self.scr.geometry()))
         self.backdrop.request(self.scr, g, interval, urgent=not self.backdrop.covers(need))
 
     def _on_backdrop(self, changed: bool):

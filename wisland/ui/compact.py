@@ -21,7 +21,7 @@ H_MEDIA = 36
 H_ACT = 40
 H_SUB = 60          # 实时字幕：上日语、下中文两行
 SUB_HOLD_S = 7.0    # 最后一句字幕之后保留多久再回到原来的视图
-W_TEXT = 640        # 显示歌词 / 实时字幕时的胶囊宽度（约为普通收起态的 3 倍）
+W_SUB_MIN, W_SUB_MAX = 190, 760  # 横向实时字幕的宽度范围
 BADGE_ORDER = ("mail", "wechat", "qq", "feishu", "dingtalk", "dsh")
 BADGE_ICON = 18.0       # 收起态来源图标（时间天气 / 形象 / 歌词右侧统一大小）
 BADGE_GAP = 4.0
@@ -354,7 +354,6 @@ class CompactView:
         self._peak = 0.0
         # 歌词（由 app 设置：services.lyrics.Lyrics 或 None）
         self.lyrics = None
-        self._lyr_w = 0.0
         self._lyr_idx = -2
         self._lyr_prev = ""
         self._lyr_t = 0.0
@@ -373,15 +372,9 @@ class CompactView:
         self.media = m or {}
 
     def set_lyrics(self, lyr):
-        """设置当前歌曲的歌词；按最长一行确定胶囊宽度（避免每句都改变宽度）。"""
+        """设置当前歌曲的歌词，换行时由当前文本计算宽度。"""
         self.lyrics = lyr if lyr else None
         self._lyr_idx, self._lyr_prev = -2, ""
-        if self.lyrics:
-            fm = QtGui.QFontMetrics(ui_font(13, W.Medium))
-            widest = max(fm.horizontalAdvance(x) for x in self.lyrics.lines)
-            self._lyr_w = clamp(widest + 160, W_TEXT, 760)      # 宽度按整首最长一句固定，不随每句变化
-        else:
-            self._lyr_w = 0.0
 
     def media_pos(self) -> float:
         m = self.media
@@ -564,11 +557,24 @@ class CompactView:
             w = 70 + fm.horizontalAdvance(a.get("title", "")) + QtGui.QFontMetrics(ui_font(12)).horizontalAdvance(a.get("sub", ""))
             return clamp(w + 24, 220, 460), H_ACT
         if m == "subtitle":
-            return W_TEXT + nb * (BADGE_ICON + BADGE_GAP), H_SUB    # 固定宽度：说话时不会一直伸缩
+            jp = " ".join(self.sub_jp.split())
+            zh = " ".join(self.sub_zh.split()) or "…"
+            width = max(QtGui.QFontMetrics(ui_font(12)).horizontalAdvance(jp),
+                        QtGui.QFontMetrics(ui_font(15, W.DemiBold)).horizontalAdvance(zh))
+            # 与两行字幕的绘制字体和左右边距一致，消息图标另外预留空间。
+            return clamp(width + 36, W_SUB_MIN, W_SUB_MAX) + self._badges_w(), H_SUB
         if m == "media":
             if not self.playing() and not self.media.get("title"):
                 return 190, H_MEDIA
-            return max(300, self._lyr_w) + 34 + nb * (BADGE_ICON + BADGE_GAP), H_MEDIA
+            line = self.lyric_now()[1]
+            title = self.media.get("title", "")
+            artist = self.media.get("artist", "")
+            text = line or (f"{title}  ·  {artist}" if artist else title)
+            fm = QtGui.QFontMetrics(ui_font(13, W.Medium))
+            # 与绘制区域一致：封面、律动条、播放键及文字两侧的间距。
+            width = clamp(fm.horizontalAdvance(text) + 134, 190, 760)
+            badges_width = nb * (BADGE_ICON + BADGE_GAP) + (10 if nb else 0)
+            return width + badges_width, H_MEDIA
         if m == "pet":
             return 150 + nb * (BADGE_ICON + BADGE_GAP), H_IDLE
         return self._idle_width(), H_IDLE
@@ -1045,7 +1051,7 @@ class CompactView:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(c)
             p.drawRoundedRect(br, 1.8, 1.8)
-        # 中间：当前歌词（有歌词时）或 标题 · 歌手，过长时滚动
+        # 中间：当前歌词或标题 · 歌手，宽度按当前显示文本计算。
         tx = cr.right() + 10
         tw = bx - 10 - tx
         title = self.media.get("title", "")
@@ -1072,10 +1078,11 @@ class CompactView:
         p.translate(0, 9 * (1 - k) if self._lyr_prev else 0)
         p.setPen(theme.text(a * (k if self._lyr_prev else 1.0)))
         t = t - self._lyr_t                           # 滚动从这一行出现时开始计时
-        if full <= tw:
+        if full <= tw or not line:
             # 歌词居中显示；歌名 · 歌手靠左
             h_al = Qt.AlignmentFlag.AlignHCenter if line else Qt.AlignmentFlag.AlignLeft
-            p.drawText(QtCore.QRectF(tx, r.y(), tw, r.height()), Qt.AlignmentFlag.AlignVCenter | h_al, text)
+            p.drawText(QtCore.QRectF(tx, r.y(), tw, r.height()), Qt.AlignmentFlag.AlignVCenter | h_al,
+                       fm.elidedText(text, Qt.TextElideMode.ElideRight, int(tw)))
         else:
             gap = 40
             period = (full + gap) / 34.0      # 34 px/s

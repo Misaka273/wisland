@@ -8,6 +8,7 @@ from PySide6 import QtCore
 
 from ..core.config import cfg
 from ..services.translate_platforms import resolve as resolve_translate
+from ..services.dictionary_catalog import custom_signature
 from .download import DownloadCancelled, download_models, models_ready
 
 
@@ -51,6 +52,7 @@ class LiveService(QtCore.QObject):
     final_zh = QtCore.Signal(str, str)           # (sid, 最终译文)
     level = QtCore.Signal(float)
     running_changed = QtCore.Signal(bool)
+    translation_mode_changed = QtCore.Signal(str)
     download_started = QtCore.Signal()
     downloading_changed = QtCore.Signal(bool)
     download_progress = QtCore.Signal(int, int, str)   # 已下载字节、总字节（0=未知）、阶段
@@ -62,10 +64,50 @@ class LiveService(QtCore.QObject):
         self.pipe = None
         self.running = False
         self.downloading = False
+        self._translation_mode = self.translation_mode()
+        self._dictionary_signature = custom_signature()
+        self._stopping = set()
+        cfg.changed.connect(self._sync_translation_mode)
         self._dl_cancel: threading.Event | None = None
         # numpy / sherpa-onnx 导入要 0.5s 以上：启动后在后台预先导入，点「开始聆听」时不卡界面
         from ..core.bg import run_bg
         run_bg(lambda: __import__("wisland.live.pipeline"))
+
+    def translation_mode(self) -> str:
+        return "ai" if cfg.get("live.translate.mode", "dictionary") == "ai" else "dictionary"
+
+    def set_translation_mode(self, mode: str):
+        if mode not in ("dictionary", "ai"):
+            raise ValueError("请选择本地词库或 AI 模型")
+        cfg.set("live.translate.mode", mode)
+        self._sync_translation_mode()
+
+    def _sync_translation_mode(self):
+        mode = self.translation_mode()
+        signature = custom_signature()
+        dictionaries_changed = signature != self._dictionary_signature
+        self._dictionary_signature = signature
+        if mode == self._translation_mode and not (mode == "dictionary" and dictionaries_changed):
+            return
+        self._translation_mode = mode
+        if self.pipe is not None:
+            self.pipe.set_translation_mode(mode, force=dictionaries_changed)
+        self.translation_mode_changed.emit(mode)
+
+    def _translation_result(self, pipe, sid, text, final, generation, source):
+        if self.pipe is not pipe or generation != pipe.translation_generation():
+            return
+        if not final:
+            if not pipe._active or sid != pipe._live["sid"]:
+                return
+            # 词库只展示当前修订；AI 流式译文允许落后同一句草稿，持续说话时也能出字。
+            if pipe._translation_mode == "dictionary" and source != pipe._partial.strip():
+                return
+        (self.final_zh if final else self.live_zh).emit(sid, text)
+
+    def _translation_error(self, pipe, message, generation):
+        if self.pipe is pipe and generation == pipe.translation_generation():
+            self.error.emit(message)
 
     def available(self) -> tuple[bool, str]:
         if not models_ready():
@@ -87,14 +129,15 @@ class LiveService(QtCore.QObject):
             return
         from .pipeline import Pipeline       # 重依赖（numpy / sherpa-onnx）用到时才导入
         p = Pipeline(_LiveConfig())
-        p.sig_status.connect(self.status)
-        p.sig_error.connect(self.error)
-        p.sig_partial.connect(self.partial)
-        p.sig_segment.connect(lambda seg: self.segment.emit(seg.sid, seg.jp))
-        p.sig_live_zh.connect(self.live_zh)
-        p.sig_final_zh.connect(self.final_zh)
-        p.sig_level.connect(self.level)
+        p.sig_status.connect(lambda message: self.status.emit(message) if self.pipe is p else None)
+        p.sig_error.connect(lambda message: self.error.emit(message) if self.pipe is p else None)
+        p.sig_partial.connect(lambda text: self.partial.emit(text) if self.pipe is p else None)
+        p.sig_segment.connect(lambda seg: self.segment.emit(seg.sid, seg.jp) if self.pipe is p else None)
+        p.sig_translation_result.connect(lambda sid, text, final, gen, source: self._translation_result(p, sid, text, final, gen, source))
+        p.sig_translation_error.connect(lambda message, gen: self._translation_error(p, message, gen))
+        p.sig_level.connect(lambda value: self.level.emit(value) if self.pipe is p else None)
         p.finished.connect(lambda p=p: self._finished() if self.pipe is p else None)
+        p.finished.connect(lambda p=p: self._stopping.discard(p))
         self.pipe = p
         self.running = True
         p.start()
@@ -174,8 +217,8 @@ class LiveService(QtCore.QObject):
                 pass
             return
         from ..core.bg import run_bg
-        self._stopping = p                     # 保持引用直到线程结束
-        run_bg(lambda: p.stop(), on_done=lambda _r: setattr(self, "_stopping", None))
+        self._stopping.add(p)                  # 每个停止中的线程都保留到 finished，快速重新开始也安全
+        run_bg(lambda: p.stop())
 
     def _finished(self):
         if self.running:

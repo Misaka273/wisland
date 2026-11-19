@@ -48,12 +48,13 @@ class Popup(QtWidgets.QWidget):
 
     def __init__(self, kind: str, title: str, sub: str, screen: QtGui.QScreen | None = None,
                  down: bool = False, scale: float = 1.0,
-                 on_open: Callable[[], None] | None = None):
+                 on_open: Callable[[], None] | None = None, glyph: str = G.MESSAGE):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
                          Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.kind = kind
         self.title = title or ""
         self.sub = sub or ""
+        self.glyph = glyph
         self.screen = screen or QtGui.QGuiApplication.primaryScreen()
         self.down = down
         self.scale = max(0.5, min(2.0, float(scale)))
@@ -103,6 +104,15 @@ class Popup(QtWidgets.QWidget):
         self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
         self._anim.start()
         self._hold.start(DURATION_MS)
+
+    def refresh_text(self, title: str, sub: str) -> bool:
+        if self._finished or self._fading:
+            return False
+        self.title, self.sub = title, sub
+        if not self._hover:
+            self._hold.start(DURATION_MS)
+        self.update()
+        return True
 
     def _fade_out(self):
         if self._finished:
@@ -271,7 +281,7 @@ class Popup(QtWidgets.QWidget):
             p.drawRoundedRect(ir, 10, 10)
             p.setFont(icon_font(16))
             p.setPen(QtGui.QColor("white"))
-            p.drawText(ir, Qt.AlignmentFlag.AlignCenter, G.MESSAGE)
+            p.drawText(ir, Qt.AlignmentFlag.AlignCenter, self.glyph)
         # 标题 / 正文
         tx = ir.right() + 12
         tw = card.right() - tx - 14
@@ -308,13 +318,19 @@ class MessagePopups:
         return key if key in POSITION_KEYS else "bottom_right"
 
     def show(self, kind: str, title: str, sub: str, screen: QtGui.QScreen | None = None,
-             on_open: Callable[[], None] | None = None):
+             on_open: Callable[[], None] | None = None, *, coalesce: bool = False, glyph: str = G.MESSAGE):
         if not cfg.get("notify.popup.enabled", True):
             return
+        if coalesce:
+            existing = next((p for p in self.items if p.kind == kind), None)
+            if existing is not None:
+                if existing.refresh_text(title, sub):
+                    return
+                existing.kill_now()
         key = self._position_key()
         p = Popup(kind, title, sub, screen,
                   down=key in ("center_bottom", "bottom_left", "bottom_right"),
-                  scale=_size_scale(), on_open=on_open)
+                  scale=_size_scale(), on_open=on_open, glyph=glyph)
         p.closed.connect(lambda p=p: self._remove(p))
         self.items.append(p)
         scr = screen or QtGui.QGuiApplication.primaryScreen()
@@ -371,3 +387,8 @@ class MessagePopups:
         for p in list(self.items):
             p.kill_now()
         self.items.clear()
+
+    def close_kind(self, kind: str):
+        for p in list(self.items):
+            if p.kind == kind:
+                p.kill_now()

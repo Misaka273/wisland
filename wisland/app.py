@@ -176,11 +176,12 @@ def main():
     from .services.clash import ClashService
     from .services.clipboard import ClipboardService
     from .services.dsh import DshService
+    from .services.headset_status import HeadsetService
     from .services.mailcheck import MailCheckService
     from .services.media import MediaService
     from .services.notify import NotifyService
     from .services.stocks import StockService
-    from .services.system import RadioService, WindowService
+    from .services.system import RadioService, WifiStatusService, WindowService
     from .services.lyrics import LyricsService
     from .services.translate import TranslateService
     from .services.weather import WeatherService, weather_glyph
@@ -203,6 +204,8 @@ def main():
     ctx.audio = AudioService()
     ctx.brightness = BrightnessService()
     ctx.radio = RadioService()
+    ctx.wifi = WifiStatusService()
+    ctx.headsets = HeadsetService()
     ctx.windows = WindowService()
     ctx.notify = NotifyService()
     ctx.dsh = DshService()
@@ -336,6 +339,18 @@ def main():
     island.wheel_compact.connect(on_wheel)
     ctx.brightness.changed.connect(P["ctl"].set_brightness)
     ctx.radio.changed.connect(P["ctl"].set_radio)
+    ctx.wifi.changed.connect(P["ctl"].set_wifi_status)
+    ctx.headsets.updated.connect(P["home"].set_headsets)
+
+    def on_headset(device, connected):
+        title = "耳机已连接" if connected else "耳机已断开"
+        name = device["name"]
+        battery = device.get("battery")
+        sub = f"{name} · 电量 {battery}%" if connected and battery is not None else name
+        popups.show("headset", title, sub, island.scr, glyph=G.HEADPHONE)
+        island.activity({"glyph": G.HEADPHONE, "title": title, "sub": sub}, 3.0)
+
+    ctx.headsets.connection_changed.connect(on_headset)
 
     # ---------------- 收起态：时间天气与小形象每隔几十秒自动轮换 ----------------
     def auto_cycle():
@@ -377,7 +392,10 @@ def main():
         glyph = module_info(kind)[1]
         body = (n.get("body") or "").strip()
         sender = (n.get("sender") or "").strip()
-        if body:
+        if kind == "wechat":
+            title = n.get("name", "微信")
+            sub = f"{n['unread']} 条未读"
+        elif body:
             # 正文预览（飞书 / 钉钉等）：有发送者就用发送者做标题，正文做副标题
             title = sender or n.get("name", kind)
             sub = body
@@ -398,16 +416,20 @@ def main():
             except Exception as e:  # noqa: BLE001
                 print("[notify] 点击弹窗打开应用失败：", e)
 
-        popups.show(kind, title, sub, island.scr, open_source)
+        popups.show(kind, title, sub, island.scr, open_source, coalesce=kind == "wechat")
         island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
                          "icon": kind_pixmap(kind),
-                         "title": title, "sub": sub}, 4.0)
+                         "title": title, "sub": sub, "message_kind": kind}, 4.0)
         if P["msg"].active:
             P["msg"].refresh()
 
     def on_counts(c):
         kinds = set(enabled_message_modules())
         c = {k: v for k, v in c.items() if k in kinds}
+        if not c.get("wechat"):
+            popups.close_kind("wechat")
+            if compact.activity and compact.activity.get("message_kind") == "wechat":
+                compact.activity = None
         compact.badges = dict(c)
         island.nav.set_badge("msg", sum(c.values()))
         if P["msg"].active:
@@ -447,32 +469,48 @@ def main():
 
     # ---------------- 实时字幕：收起态显示最新一句 ----------------
     # 收起态两行显示：上面日语、下面中文；有人说话时优先显示，安静几秒后回到原视图（不打断音乐）
-    sub_st = {"sid": None}
+    sub_st = {"sid": None, "draft": False, "jp": ""}
 
     def on_partial(jp):
+        sub_st["draft"] = bool(jp)
         if jp:
-            compact.set_sub(jp=jp)
+            changed = jp != sub_st["jp"]
+            sub_st.update(sid=None, jp=jp)
+            compact.set_sub(jp=jp, zh="" if changed else None)
             island._kick()
 
     def on_segment(sid, jp):
-        if sid != sub_st["sid"]:
-            sub_st["sid"] = sid
-        compact.set_sub(jp=jp)
+        if sub_st["draft"]:
+            return                       # 较早整句的识别结果不能覆盖正在显示的新草稿
+        sub_st.update(sid=sid, jp=jp)
+        compact.set_sub(jp=jp, zh="")
         island._kick()
 
-    def on_zh(sid, zh):
-        if zh:
+    def on_live_zh(sid, zh):
+        if zh and sub_st["draft"]:
+            compact.set_sub(zh=zh)
+            island._kick()
+
+    def on_final_zh(sid, zh):
+        if zh and not sub_st["draft"] and sid == sub_st["sid"]:
             compact.set_sub(zh=zh)
             island._kick()
 
     def on_running(on):
+        if not on:
+            sub_st.update(sid=None, draft=False, jp="")
         compact.set_sub_running(on)
+        island._kick()
+
+    def on_subtitle_mode(_mode):
+        compact.set_sub(zh="")
         island._kick()
     ctx.live.partial.connect(on_partial)
     ctx.live.segment.connect(on_segment)
-    ctx.live.live_zh.connect(on_zh)
-    ctx.live.final_zh.connect(on_zh)
+    ctx.live.live_zh.connect(on_live_zh)
+    ctx.live.final_zh.connect(on_final_zh)
     ctx.live.running_changed.connect(on_running)
+    ctx.live.translation_mode_changed.connect(on_subtitle_mode)
     island.play_pause_requested.connect(lambda: ctx.media.play_pause())
     ctx.learn.notice.connect(lambda t: island.activity({"glyph": _G().CHECK, "title": t}, 2.6))
     ctx.live.error.connect(lambda m: island.activity({"glyph": G.LIVE, "title": "实时字幕", "sub": m}, 4))
@@ -730,7 +768,7 @@ def main():
     if getattr(sys, "frozen", False):
         QtCore.QTimer.singleShot(
             1500, lambda: packaged_update.confirm_startup(ROOT, APP_VERSION))
-    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify, ctx.dsh, ctx.stocks,
+    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.wifi, ctx.headsets, ctx.windows, ctx.notify, ctx.dsh, ctx.stocks,
               ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
         try:
             if not hasattr(s, "start"):
@@ -750,7 +788,7 @@ def main():
             except RuntimeError:
                 pass
         ctx.live.stop(wait=True)
-        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.dsh, ctx.stocks,
+        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.wifi, ctx.headsets, ctx.notify, ctx.dsh, ctx.stocks,
                   ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
             try:
                 s.stop()

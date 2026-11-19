@@ -14,7 +14,9 @@ from ctypes import wintypes as W
 
 from PySide6 import QtCore, QtGui
 
-from wisland.core.bg import launch, ui
+from wisland.core.bg import launch, run_bg, ui
+
+from .wifi_status import wifi_status
 
 
 # ======================================================================
@@ -35,8 +37,7 @@ except Exception:  # noqa: BLE001
 class RadioService(QtCore.QObject):
     """changed(dict): {wifi_on, bt_on, wifi_available, bt_available}
 
-    只读无线电的开 / 关状态；不读取 Wi-Fi 名称或信号强度。
-    Windows 11 24H2 起读取 SSID 会被算作访问位置，任务栏位置图标会反复闪烁。
+    本服务只读取无线电的开 / 关；连接状态和信号由 WifiStatusService 提供。
     """
 
     changed = QtCore.Signal(dict)
@@ -170,6 +171,41 @@ class RadioService(QtCore.QObject):
     def set_bluetooth(self, on: bool):
         if _Radio is not None:
             self._set(int(_RK.BLUETOOTH), bool(on))
+
+
+class WifiStatusService(QtCore.QObject):
+    """定时读取连接状态和信号格数，供控制页使用。"""
+
+    changed = QtCore.Signal(object, object)
+    POLL_MS = 5000
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        ui(lambda: None)
+        self._busy = False
+        self._last = None
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(self.POLL_MS)
+        self._timer.timeout.connect(self.refresh)
+
+    def start(self):
+        self._timer.start()
+        self.refresh()
+
+    def stop(self):
+        self._timer.stop()
+
+    def refresh(self):
+        if not self._timer.isActive() or self._busy:
+            return
+        self._busy = True
+        run_bg(wifi_status, on_done=self._finish, on_error=lambda _error: self._finish((None, None)))
+
+    def _finish(self, state):
+        self._busy = False
+        if self._timer.isActive() and state != self._last:
+            self._last = state
+            self.changed.emit(*state)
 
 
 # ======================================================================

@@ -244,9 +244,11 @@ class LiveView(QtWidgets.QWidget):
         before = self._content_h
         r = self._row(sid)
         r["jp"] = jp
-        if not r["zh"] and self.partial_zh:
-            r["zh"] = self.partial_zh          # 草稿译文先挂到这一句，等最终译文覆盖
-        self.partial, self.partial_zh = "", ""
+        # 旧句校对可能晚于下一句草稿到达，不能把新草稿的中文挂给旧句或清空正在说的话。
+        if not self.partial:
+            if not r["zh"] and self.partial_zh:
+                r["zh"] = self.partial_zh
+            self.partial_zh = ""
         self._grow(before)
         self.update()
 
@@ -266,6 +268,8 @@ class LiveView(QtWidgets.QWidget):
         self.update()
 
     def on_partial(self, jp):
+        if jp != self.partial:
+            self.partial_zh = ""
         self.partial = jp
         self.update()
 
@@ -661,17 +665,26 @@ class TranslatePage(Page):
         # 实时字幕（移植自译声：系统声音 → 日语识别 → 翻译）
         self.live_btn = PillButton("开始聆听", G.LIVE, height=30, primary=True)
         self.live_btn.clicked.connect(lambda: ctx.live.toggle())
+        self.live_mode_sel = select_cls([("dictionary", "本地词库"), ("ai", "AI 翻译")],
+                                        ctx.live.translation_mode(), 126)
+        self.live_mode_sel.owner = self
+        self.live_mode_sel.setAccessibleName("实时字幕翻译方式")
+        self.live_mode_sel.setToolTip("仅识别日语，可在聆听时切换本地词库或 AI 翻译")
+        self.live_mode_sel.changed.connect(self._live_mode_selected)
         self.live_status = Label("", 11.5, level=3)
+        self.live_note = Label("", 11, level=3, wrap=True)
+        self.live_note.setFixedHeight(36)
         self.level = LevelBar()
         clear = IconButton(G.TRASH, 30, 12, "清空")
         self.view = LiveView()
-        self.view.hint = "播放日语视频后点「开始聆听」" + (
+        self.view.hint = "仅支持日语；播放日语视频后点「开始聆听」" + (
             "" if ctx.live.available()[0] else "\n（第一次使用会先自动下载约 630MB 的识别模型）")
         clear.clicked.connect(self.view.clear)
         live_card = Card(radius=16)
         live_card.setLayout(vbox((self.view, 1), margins=(10, 8, 10, 8)))
         live_w = QtWidgets.QWidget()
-        live_w.setLayout(vbox(hbox(self.live_btn, self.level, self.live_status, None, clear, spacing=8), (live_card, 1), spacing=8))
+        live_w.setLayout(vbox(hbox(self.live_btn, self.live_mode_sel, self.level, (self.live_status, 1), clear, spacing=8),
+                              self.live_note, (live_card, 1), spacing=8))
 
         # 查词与单词本
         from ..lookup import LookupPopup
@@ -680,13 +693,17 @@ class TranslatePage(Page):
         self.view.word_clicked.connect(self._word_clicked)
         self.book = WordbookView(ctx, self.lookup)
         self.book.want_focus(self.want_focus)
+        from ..dictionary_manager import DictionaryManager
+        self.dictionary = DictionaryManager(owner=self)
+        self.dictionary.focus_wanted.connect(self.want_focus)
 
-        self.mode = Segmented(["文本", "实时字幕", "单词本"])
-        self.mode.setFixedWidth(240)
+        self.mode = Segmented(["文本", "实时字幕", "单词本", "词典"])
+        self.mode.setFixedWidth(310)
         self.modes = QtWidgets.QStackedWidget()
         self.modes.addWidget(text_w)
         self.modes.addWidget(live_w)
         self.modes.addWidget(self.book)
+        self.modes.addWidget(self.dictionary)
         self.mode.changed.connect(self.modes.setCurrentIndex)
         self.modes.currentChanged.connect(self._sync_target_language)
         self.setLayout(vbox(hbox(self.mode, None), (self.modes, 1), spacing=8))
@@ -700,10 +717,12 @@ class TranslatePage(Page):
         lv.status.connect(self.live_status.setText)
         lv.error.connect(lambda m: self.live_status.setText(m))
         lv.running_changed.connect(self._live_state)
+        lv.translation_mode_changed.connect(self._live_mode_changed)
         lv.downloading_changed.connect(self._download_state)
         lv.download_progress.connect(self._download_progress)
         lv.download_note.connect(self.live_status.setText)
         lv.download_done.connect(self._download_done)
+        self._sync_live_note()
         theme.changed.connect(self._style)
         self._style()
         ctx.translate.delta.connect(self._delta)
@@ -832,6 +851,8 @@ class TranslatePage(Page):
         super().on_show()
         self.sync_quick()
         self._sync_target_language()
+        self.live_mode_sel.set_value(self.ctx.live.translation_mode())
+        self._sync_live_note()
 
     def lookup(self, word: str, ctx: dict):
         if not word:
@@ -868,6 +889,23 @@ class TranslatePage(Page):
     def show_live(self):
         self.mode.set_index(1)
         self.modes.setCurrentIndex(1)
+
+    def _live_mode_selected(self):
+        self.ctx.live.set_translation_mode(self.live_mode_sel.value())
+
+    def _live_mode_changed(self, mode: str):
+        self.live_mode_sel.set_value(mode)
+        self.view.partial_zh = ""
+        self.view.update()
+        self._sync_live_note()
+
+    def _sync_live_note(self):
+        if self.live_mode_sel.value() == "ai":
+            self.live_note.setText("仅日语 → 简体中文 · AI 翻译完整句子\n"
+                                   "使用「设置 → 翻译」的平台与模型，需要配置 API Key。")
+        else:
+            self.live_note.setText("仅日语 → 简体中文 · 本地词库无需 API Key\n"
+                                   "按词语和短语给出释义，未收录内容保留日语原文。")
 
     def _live_state(self, on: bool):
         self.live_btn.set_text("停止聆听" if on else "开始聆听")

@@ -57,7 +57,7 @@ SECTION_OPTIONS = [
 KIND_OPTIONS = [("qq", "QQ"), ("wechat", "微信"), ("mail", "邮件"),
                 ("feishu", "飞书"), ("dingtalk", "钉钉"), ("dsh", "DeepSeek")]
 # 正文预览只对读 toast 的来源有意义；DeepSeek 的正文来自会话日志，始终显示
-BODY_KIND_OPTIONS = [("qq", "QQ"), ("wechat", "微信"), ("mail", "邮件"),
+BODY_KIND_OPTIONS = [("qq", "QQ"), ("mail", "邮件"),
                      ("feishu", "飞书"), ("dingtalk", "钉钉")]
 
 # (key, 标题, 图标)
@@ -3324,8 +3324,8 @@ class SettingsWindow(QtWidgets.QWidget):
             "notify": "消息页显示的模块、提醒正文、桌面弹窗，以及邮件未读检查。",
             "stocks": "自选股、行情刷新间隔与涨跌幅提醒。",
             "weather": "天气数据源、默认城市与多城市列表。",
-            "translate": "文本翻译的目标语言，以及翻译与实时字幕共用的平台和模型。",
-            "live": "系统声音 → 日语识别 → 中文翻译的实时字幕参数。修改后重新开启实时字幕生效。",
+            "translate": "文本翻译的目标语言与模型平台。实时字幕选择 AI 模式时也使用这里的接口。",
+            "live": "仅识别日语，显示简体中文。字幕模式保存后立即切换；声音与识别参数重新开启字幕后生效。",
             "launcher": "剪贴板保留条数与主页底部的应用启动器。",
             "system": "Clash Verge 与亮度控制（Twinkle）的本地路径。",
             "advanced": "配置文件的位置、导入导出，以及恢复默认设置。",
@@ -3692,7 +3692,7 @@ class SettingsWindow(QtWidgets.QWidget):
         f.multi("notify.modules", "启用的模块",
                 "消息页显示的模块；也可以在消息页点 + 添加。", KIND_OPTIONS)
         f.multi("notify.body_preview", "显示正文预览",
-                "飞书 / 钉钉可以从右下角通知浮窗读取发送人与正文；其他应用只有写进 Windows 通知中心才有正文。",
+                "飞书 / 钉钉可以从右下角浮窗读取正文。微信显示未读汇总。",
                 BODY_KIND_OPTIONS)
 
         f.section("DeepSeek 桌面版")
@@ -3791,6 +3791,9 @@ class SettingsWindow(QtWidgets.QWidget):
     # ================================================================ 页：翻译
     def _page_translate(self, f: Form):
         f.section("文本翻译")
+        dictionary_button = Button("管理词库", glyph=G.OPEN, height=32)
+        dictionary_button.clicked.connect(self._open_dictionary_manager)
+        f._add_row(Row("自定义词库", "按来源与目标语言添加词库，查看、搜索已经设置的全部词条。词库管理中的修改会立即保存。", dictionary_button))
         f.text("translate.target_language", "目标语言",
                "自动识别原文语言。可填写英语、繁体中文等语言名称，留空使用简体中文。",
                placeholder=default_of("translate.target_language"), width=200)
@@ -3817,7 +3820,7 @@ class SettingsWindow(QtWidgets.QWidget):
         sec_platform = f.section("平台与模型")
         initial_platform = custom_id if cfg.get("translate.custom_enabled") else selected_platform
         plat_sel = Select(platform_options(), initial_platform, 270)
-        plat_row = f._add_row(Row("平台", "选择翻译与实时字幕使用的模型平台。", plat_sel))
+        plat_row = f._add_row(Row("平台", "选择文本翻译与 AI 实时字幕使用的模型平台。", plat_sel))
         model_sel = Select([], "", 240)
         model_row = f._add_row(Row("模型", "选择平台的模型，或手动填写模型 ID。", model_sel))
         model_input = Input("", "填写模型 ID", width=240)
@@ -4000,6 +4003,13 @@ class SettingsWindow(QtWidgets.QWidget):
 
     # ================================================================ 页：实时字幕
     def _page_live(self, f: Form):
+        f.section("字幕模式")
+        f.choice("live.translate.mode", "翻译方式",
+                 "仅日语 → 简体中文。本地词库按词语、短语快速释义，未收录内容保留原文；AI 翻译整句，使用「翻译」页配置的接口。",
+                 [("dictionary", "本地词库（默认）"), ("ai", "AI 翻译")], width=180)
+        dictionary_button = Button("管理词库", glyph=G.OPEN, height=32)
+        dictionary_button.clicked.connect(self._open_dictionary_manager)
+        f._add_row(Row("自定义词库", "添加其他语言的词库、浏览与搜索词条。管理中的修改会立即保存，无需再次点本窗口的保存。", dictionary_button))
         f.section("声音来源")
         f.choice("live.audio.source", "采集来源",
                  "系统声音 = 采集扬声器输出；麦克风 = 采集环境声。",
@@ -4012,7 +4022,7 @@ class SettingsWindow(QtWidgets.QWidget):
                  100, 1500, step=50, suffix="毫秒")
         f.number("live.vad.min_speech_ms", "最短语音", "短于这个长度的声音忽略。",
                  100, 1000, step=50, suffix="毫秒")
-        f.section("日语识别")
+        f.section("日语识别（仅支持日语）")
         f.path("live.models_dir", "模型目录",
                "parakeet-ja 与 silero_vad.onnx 所在目录；相对路径以 wisland 目录为准。", kind="dir")
         f.switch("live.asr.partial", "实时显示正在识别的内容", "关闭后只显示整句校对结果。")
@@ -4024,10 +4034,14 @@ class SettingsWindow(QtWidgets.QWidget):
         f.section("字幕翻译")
         f.switch("live.translate.enabled", "翻译成中文", "关闭后只显示日语识别结果。")
         f.switch("live.translate.live", "边说边译", "只翻译还在滚动的草稿；关闭后等整句出来再翻。")
-        f.number("live.translate.live_min_interval_ms", "最小翻译间隔", "限制翻译请求频率。",
+        f.number("live.translate.live_min_interval_ms", "AI 最小翻译间隔", "仅 AI 模式生效，限制翻译请求频率。本地词库随识别文本更新。",
                  300, 3000, step=100, suffix="毫秒")
-        f.number("live.translate.live_min_new_chars", "最少新增字数", "新增不足这么多字就暂不翻译。", 1, 20)
-        f.number("live.translate.context_lines", "上下文行数", "带上前面几句作为翻译上下文。", 0, 10)
+        f.number("live.translate.live_min_new_chars", "AI 最少新增字数", "仅 AI 模式生效，新增不足这么多字就暂不翻译。", 1, 20)
+        f.number("live.translate.context_lines", "AI 上下文行数", "仅 AI 模式生效，带上前面几句作为翻译上下文。", 0, 10)
+
+    def _open_dictionary_manager(self):
+        from .dictionary_manager import open_dictionary_manager
+        open_dictionary_manager(self)
 
     # ================================================================ 页：启动器
     def _page_launcher(self, f: Form):

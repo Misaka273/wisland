@@ -193,9 +193,10 @@ DEFAULTS: dict = {
         "vad": {"threshold": 0.4, "min_silence_ms": 350, "min_speech_ms": 200, "max_segment_s": 10},
         "asr": {"partial": True, "draft_mode": "rolling", "draft_interval_ms": 500, "draft_threads": 4,
                 "final_engine": "parakeet", "final_threads": 6, "max_segment_s": 10, "context_prompt": False},
-        "translate": {"enabled": True, "live": True, "live_min_interval_ms": 900, "live_min_new_chars": 4,
+        "translate": {"mode": "dictionary", "enabled": True, "live": True, "live_min_interval_ms": 900, "live_min_new_chars": 4,
                       "context_lines": 3},
     },
+    "dictionary": {"custom": []},     # 自定义词库：名称、语言对、文件路径与启用状态
     "learn": {
         "source": "",                 # 卡片来源标记，写进单词本 cards.source；留空即不标注
     },

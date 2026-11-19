@@ -8,7 +8,8 @@
   D. 飞书 / 钉钉的自绘通知浮窗：用 WinEvent 监听右下角新出现的无边框弹窗（这两个应用
      默认不走 Windows 系统通知，也不闪任务栏，只能从浮窗识别）。
 
-隐私：邮件不带发件人；QQ / 微信 / 飞书 / 钉钉 可带 "sender"（toast 第一行文字）；
+微信合并为一条本地未读汇总，主窗口切到前台时清零。
+隐私：邮件和微信汇总不带发送人；QQ / 飞书 / 钉钉 可带 "sender"（toast 第一行文字）；
 notify.body_preview 里的模块额外读取 toast 正文做预览（只在内存里，不落盘）。
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ WPN_DB = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpn
 POLL_MS = 1500
 MAIL_FILE_MS = 20_000
 FLASH_DEDUPE_S = 8.0
+WECHAT_TOAST_MATCH_S = 2.0
 POPUP_FALLBACK_MS = 2000
 POPUP_DEDUPE_S = 1.5
 POPUP_SEEN_S = 10.0
@@ -108,6 +110,11 @@ _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 _user32.GetClassNameW.restype = ctypes.c_int
 _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 _user32.GetWindowTextW.restype = ctypes.c_int
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.IsIconic.argtypes = [wintypes.HWND]
+_user32.IsIconic.restype = wintypes.BOOL
+_user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.GetWindow.restype = wintypes.HWND
 _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 _user32.MonitorFromWindow.restype = wintypes.HANDLE
 _user32.GetMonitorInfoW.restype = wintypes.BOOL
@@ -125,6 +132,7 @@ WS_POPUP = 0x80000000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 MONITOR_DEFAULTTONEAREST = 2
+GW_OWNER = 4
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 _user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
@@ -173,6 +181,25 @@ def exe_of_hwnd(hwnd: int) -> str:
             return ""
     except Exception:  # noqa: BLE001
         return ""
+
+
+def wechat_main_in_foreground() -> bool:
+    """只识别前台的微信主窗口，排除最小化、托盘和其它微信窗口。"""
+    hwnd = _user32.GetForegroundWindow()
+    if (not hwnd or not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd)
+            or _user32.GetWindow(hwnd, GW_OWNER)):
+        return False
+    title = ctypes.create_unicode_buffer(64)
+    _user32.GetWindowTextW(hwnd, title, len(title))
+    if title.value.strip().casefold() not in {"微信", "weixin", "wechat"}:
+        return False
+    cls = ctypes.create_unicode_buffer(128)
+    _user32.GetClassNameW(hwnd, cls, len(cls))
+    name = cls.value.casefold()
+    if (name not in {"wechatmainwndforpc", "mmui::mainwindow"}
+            and not (name.startswith("qt") and name.endswith("qwindowicon"))):
+        return False
+    return exe_of_hwnd(hwnd) in {"weixin.exe", "wechat.exe"}
 
 
 def looks_like_notify_popup(hwnd: int) -> bool:
@@ -362,6 +389,11 @@ class NotifyService(QtCore.QObject):
         self.counts: dict[str, int] = {}
         self.history: list[dict] = []
         self._last_by_kind: dict[str, float] = {}
+        self._wechat_foreground = False
+        self._wechat_read_at = 0.0
+        self._wechat_last_flash = float("-inf")
+        self._wechat_pending_flash: float | None = None
+        self._wechat_last_toast: float | None = None
         self._last_mail_toast = 0.0
         self._max_id: int | None = None
         self._busy = False
@@ -408,6 +440,12 @@ class NotifyService(QtCore.QObject):
         self._emit(d)
 
     def clear(self, kind: str):
+        if kind == "wechat":
+            self._reset_wechat_sources()
+            for i, entry in enumerate(self.history):
+                if entry.get("kind") == kind:
+                    self.history[i] = {**entry, "unread": 0}
+                    break
         if self.counts.get(kind):
             self.counts[kind] = 0
             self.counts_changed.emit(dict(self.counts))
@@ -418,6 +456,8 @@ class NotifyService(QtCore.QObject):
 
     def clear_messages(self, kind: str | None = None):
         """清空全部消息，或只清空某个模块的消息（未读计数 + 历史）。"""
+        if kind in (None, "wechat"):
+            self._reset_wechat_sources()
         if kind is None:
             self.counts.clear()
             self.history.clear()
@@ -445,7 +485,10 @@ class NotifyService(QtCore.QObject):
                 res = "launched" if launch(expand(target)) else "failed"
         if kind == "mail" and res != "focused":
             self._open_mail(target)
-        self.clear(kind)
+        if kind == "wechat":
+            self._sync_wechat_foreground()
+        else:
+            self.clear(kind)
 
     @staticmethod
     def _open_mail(target: str = "") -> bool:
@@ -504,7 +547,14 @@ class NotifyService(QtCore.QObject):
                 return
             kind = m.get("kind", exe)
             now = time.time()
-            if now - self._last_by_kind.get(kind, 0) < FLASH_DEDUPE_S:
+            if kind == "wechat":
+                if kind not in self._enabled_modules():
+                    return
+                self._sync_wechat_foreground()
+                if now - self._wechat_last_flash < FLASH_DEDUPE_S:
+                    return
+                self._wechat_last_flash = now
+            elif now - self._last_by_kind.get(kind, 0) < FLASH_DEDUPE_S:
                 return
             self._emit({"kind": kind, "name": m.get("name", kind), "source": "flash",
                         "exe": exe, "time": now})
@@ -633,6 +683,9 @@ class NotifyService(QtCore.QObject):
         kind = d["kind"]
         if kind not in self._enabled_modules():
             return
+        if kind == "wechat":
+            self._merge_wechat(d)
+            return
         self._last_by_kind[kind] = time.time()
         if kind == "mail":
             d.pop("sender", None)
@@ -642,6 +695,44 @@ class NotifyService(QtCore.QObject):
         del self.history[HISTORY_MAX:]
         self.counts[kind] = self.counts.get(kind, 0) + 1
         self.notified.emit(d)
+        self.counts_changed.emit(dict(self.counts))
+
+    def _sync_wechat_foreground(self):
+        foreground = wechat_main_in_foreground()
+        if foreground and not self._wechat_foreground:
+            self.clear("wechat")
+        self._wechat_foreground = foreground
+
+    def _reset_wechat_sources(self):
+        self._wechat_read_at = time.time()
+        self._wechat_pending_flash = self._wechat_last_toast = None
+        self._wechat_last_flash = float("-inf")
+
+    def _merge_wechat(self, d: dict):
+        stamp = float(d.get("time") or time.time())
+        if stamp <= self._wechat_read_at:
+            return  # 后台通知轮询可能在清零后才交付已经看过的通知
+        source = d.get("source")
+        if source == "toast":
+            self._wechat_last_toast = max(self._wechat_last_toast or stamp, stamp)
+            if (self._wechat_pending_flash is not None
+                    and abs(stamp - self._wechat_pending_flash) <= WECHAT_TOAST_MATCH_S):
+                self._wechat_pending_flash = None
+                return  # 同一条消息先收到任务栏提醒，后收到 Windows 通知
+        elif source == "flash":
+            if self._wechat_last_toast is not None and abs(stamp - self._wechat_last_toast) <= WECHAT_TOAST_MATCH_S:
+                return
+            self._wechat_pending_flash = stamp
+        unread = self.counts.get("wechat", 0) + 1
+        previous = next((entry for entry in self.history if entry.get("kind") == "wechat"), {})
+        summary = {"kind": "wechat", "name": d.get("name", "微信"), "source": source, "time": stamp,
+                   "unread": unread, "exe": d.get("exe") or previous.get("exe", ""),
+                   "open": d.get("open") or previous.get("open", "")}
+        self.history[:] = [entry for entry in self.history if entry.get("kind") != "wechat"]
+        self.history.insert(0, summary)
+        del self.history[HISTORY_MAX:]
+        self.counts["wechat"] = unread
+        self.notified.emit(summary)
         self.counts_changed.emit(dict(self.counts))
 
     @staticmethod
@@ -658,7 +749,11 @@ class NotifyService(QtCore.QObject):
         return None
 
     def _tick(self):
-        if self._busy or not self._running:
+        if not self._running:
+            return
+        if "wechat" in self._enabled_modules():
+            self._sync_wechat_foreground()
+        if self._busy:
             return
         self._busy = True
         run_bg(self._poll_db, on_done=self._on_rows, on_error=lambda e: setattr(self, "_busy", False))
@@ -698,8 +793,10 @@ class NotifyService(QtCore.QObject):
 
     def _on_rows(self, rows):
         self._busy = False
-        if not rows:
+        if not self._running or not rows:
             return
+        if "wechat" in self._enabled_modules():
+            self._sync_wechat_foreground()
         apps = cfg.get("notify.toast_apps") or {}
         body_kinds = body_preview_kinds()
         for _id, primary, arrival, ntype, payload in rows:
@@ -712,8 +809,11 @@ class NotifyService(QtCore.QObject):
                 kind = m.get("kind", "other")
                 d = {"kind": kind, "name": m.get("name", kind), "source": "toast",
                      "open": m.get("open", ""), "time": filetime_to_epoch(arrival)}
+                if kind == "wechat":
+                    self._emit(d)
+                    continue
                 texts = toast_texts(payload)
-                if texts and kind in ("qq", "wechat", "feishu", "dingtalk"):
+                if texts and kind in ("qq", "feishu", "dingtalk"):
                     if len(texts) > 1 or kind not in body_kinds:
                         d["sender"] = texts[0][:40]
                 if kind in body_kinds:

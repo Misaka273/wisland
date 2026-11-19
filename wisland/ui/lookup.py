@@ -7,6 +7,7 @@ import ctypes
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..core.bg import run_bg
 from .theme import G, W, theme, ui_font
 from .widgets import IconButton, LineEdit, PillButton, hbox, painter, vbox
 
@@ -28,6 +29,7 @@ class LookupPopup(QtWidgets.QWidget):
         self.resize(380, 340)
         self._ctx: dict = {}
         self._entries: list = []
+        self._lookup_generation = 0
         self.header = QtWidgets.QLabel()
         self.header.setTextFormat(Qt.TextFormat.RichText)
         self.edit = LineEdit("查词")
@@ -102,6 +104,7 @@ class LookupPopup(QtWidgets.QWidget):
             self.island.locks.add("lookup")
 
     def hideEvent(self, e):
+        self._lookup_generation += 1
         self._watch.stop()
         if self.island is not None:
             self.island.locks.discard("lookup")
@@ -135,8 +138,32 @@ class LookupPopup(QtWidgets.QWidget):
         self._lookup(text, one.lemma if one else "", one.reading if one else "", one.pos if one else "")
 
     def _lookup(self, word, surface="", reading="", pos=""):
+        self._lookup_generation += 1
+        generation = self._lookup_generation
+        self._entries = []
+        self.header.setText(f'<span style="font-size:22px;font-weight:600">{_esc(word)}</span>')
+        self.body.setPlainText("正在查词…")
+        self.status.setText("")
+        self.btn_add.setEnabled(False)
+
+        def query():
+            entries, error = self.learn.lookup(word, surface, reading)
+            head = entries[0].term if entries else word
+            return entries, error, self.learn.has_word(head)
+
+        run_bg(query, on_done=lambda result: self._show_lookup(generation, result, word, surface, reading, pos),
+               on_error=lambda error: self._show_lookup(generation, ([], f"词典读取失败：{error}", False),
+                                                       word, surface, reading, pos))
+
+    def _show_lookup(self, generation, result, word, surface, reading, pos):
+        # 窗口关闭或切换查询后，丢弃迟到的词库读取结果。
+        try:
+            if generation != self._lookup_generation or not self.isVisible():
+                return
+        except RuntimeError:
+            return
         from ..learn.tokenizer import kata_to_hira
-        entries, err = self.learn.lookup(word, surface, reading)
+        entries, err, exists = result
         self._entries = entries
         head = entries[0].term if entries else word
         head_r = entries[0].reading if entries else reading
@@ -167,7 +194,6 @@ class LookupPopup(QtWidgets.QWidget):
                 rd = f' <span style="color:{acc}">【{_esc(e.reading)}】</span>' if e.reading and e.reading != e.term else ""
                 parts.append(f'<p style="margin:2px 0"><b>{_esc(e.term)}</b>{rd}</p>{e.html}')
             self.body.setHtml("".join(parts))
-        exists = self.learn.has_word(head)
         self.btn_add.set_text("加入单词本")
         self.btn_add.setEnabled(True)
         self.status.setText("已在单词本" if exists else "")

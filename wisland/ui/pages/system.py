@@ -85,13 +85,18 @@ class ControlsPage(Page):
         self.proxy = Tile(G.GLOBE, "系统代理")
         self.tun = Tile(G.BOLT, "TUN 模式")
         self._radio = {}
+        self._wifi_connected: bool | None = None
+        self._wifi_bars: int | None = None
         self._clash = {}
+        self._render_wifi()
         self.wifi.clicked.connect(lambda: self._toggle("wifi"))
         self.bt.clicked.connect(lambda: self._toggle("bt"))
         self.proxy.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
         self.tun.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
         grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
+        grid.setColumnMinimumWidth(0, 140)  # 留出完整的 WLAN 状态和信号文字
         for i, t in enumerate((self.wifi, self.bt, self.proxy, self.tun)):
             grid.addWidget(t, i // 2, i % 2)
 
@@ -163,12 +168,38 @@ class ControlsPage(Page):
 
     def set_radio(self, d: dict):
         self._radio = d
-        self.wifi.set_state(bool(d.get("wifi_on")),
-                            "已开启" if d.get("wifi_on") else "已关闭",
-                            d.get("wifi_available", True))
+        self._render_wifi()
         bt_ok = d.get("bt_available", True)
         self.bt.set_state(bool(d.get("bt_on")),
                           ("已开启" if d.get("bt_on") else "已关闭") if bt_ok else "未检测到 · 点击打开设置", bt_ok)
+
+    def set_wifi_status(self, connected: bool | None, bars: int | None):
+        self._wifi_connected = connected
+        self._wifi_bars = bars
+        self._render_wifi()
+
+    def _render_wifi(self):
+        radio_on = self._radio.get("wifi_on")
+        radio_available = self._radio.get("wifi_available", True)
+        connected = self._wifi_connected
+        bars = self._wifi_bars
+        radio_off = radio_available and radio_on is False
+        if radio_off:
+            sub = detail = "已关闭"
+        elif connected is True:
+            sub = "已连接"
+            if type(bars) is int and 0 <= bars <= 5:
+                sub += f" {bars}/5"
+                detail = f"已连接，信号强度 {bars}/5 格"
+            else:
+                detail = "已连接，信号强度未知"
+        elif connected is False:
+            sub = detail = "未连接"
+        else:
+            sub = detail = "连接未知" if radio_available else "未检测到"
+        self.wifi.set_state(not radio_off and (radio_on is True or connected is True), sub, radio_available)
+        self.wifi.setToolTip(f"WLAN {detail}")
+        self.wifi.setAccessibleName(f"WLAN，{detail}")
 
     def set_clash(self, d: dict):
         self._clash = d
@@ -224,6 +255,9 @@ class ControlsPage(Page):
         super().on_show()
         self.ctx.brightness.refresh()
         self.ctx.radio.refresh()
+        wifi = getattr(self.ctx, "wifi", None)
+        if wifi is not None:
+            wifi.refresh()
 
 
 # ======================================================================== 窗口切换

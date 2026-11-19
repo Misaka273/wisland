@@ -34,6 +34,8 @@ class Pipeline(QtCore.QThread):
     sig_segment = QtCore.Signal(object)          # Segment 最终日语
     sig_live_zh = QtCore.Signal(str, str)        # (sid, 实时译文增量后的全文)
     sig_final_zh = QtCore.Signal(str, str)       # (sid, 最终译文)
+    sig_translation_result = QtCore.Signal(str, str, bool, int, str)  # sid、译文、整句、翻译代次、原文
+    sig_translation_error = QtCore.Signal(str, int)
     sig_translate_queue = QtCore.Signal(dict)
     sig_translate_failed = QtCore.Signal(str, str)
     sig_translate_info = QtCore.Signal(dict)     # 本次翻译来自哪个服务/耗时
@@ -52,9 +54,15 @@ class Pipeline(QtCore.QThread):
         self._draft_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="draft-asr")
         self._trans_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="translate")   # API 可并发
         self._live_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="translate-live")
+        self._dictionary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-dictionary")
         self._pools_closed = False
         self._translate_gate = threading.Lock()
-        self._translation_state_lock = threading.Lock()
+        self._translation_state_lock = threading.RLock()
+        self._translation_mode = "ai" if config.get("translate.mode", "dictionary") == "ai" else "dictionary"
+        self._translation_generation = 0
+        self._latest_final = None
+        self._pending_live = {}
+        self._live_workers = set()
         self._pending_final = {}
         self._failed_translations = {}
         self._live_task_inflight = False
@@ -103,7 +111,7 @@ class Pipeline(QtCore.QThread):
         if self._pools_closed:
             return
         self._pools_closed = True
-        for pool in (self._final_pool, self._draft_pool, self._trans_pool, self._live_pool):
+        for pool in (self._final_pool, self._draft_pool, self._trans_pool, self._live_pool, self._dictionary_pool):
             try:
                 pool.shutdown(wait=True, cancel_futures=True)
             except Exception:  # noqa: BLE001
@@ -417,6 +425,38 @@ class Pipeline(QtCore.QThread):
             self._maybe_live_translate(time.time())
 
     # ------------------------------------------------------------- 翻译
+    def translation_generation(self) -> int:
+        with self._translation_state_lock:
+            return self._translation_generation
+
+    def set_translation_mode(self, mode: str, force: bool = False) -> None:
+        """只切换翻译引擎，语音采集和已加载的日语识别模型继续运行。"""
+        mode = "ai" if mode == "ai" else "dictionary"
+        with self._translation_state_lock:
+            if mode == self._translation_mode and not force:
+                return
+            self._translation_mode = mode
+            self._translation_generation += 1
+            self._pending_live.clear()
+            self._failed_translations.clear()
+            self._live.update(busy=False, text="", last_req=0.0, latency=0.0)
+            latest = self._latest_final
+        self._maybe_live_translate(time.time())
+        if latest is not None and self.cfg.get("translate.enabled", True):
+            self.enqueue_translation(*latest)
+
+    def _translation_obsolete(self, generation: int) -> bool:
+        return self._stop.is_set() or generation != self.translation_generation()
+
+    def _publish_translation(self, sid: str, text: str, final: bool, generation: int, source: str) -> None:
+        with self._translation_state_lock:
+            if self._translation_obsolete(generation):
+                return
+            signal = self.sig_final_zh if final else self.sig_live_zh
+            signal.emit(sid, text)
+            # 服务层在 Qt 队列交付时再次核对代次，旧模式已入队的增量也不能回流。
+            self.sig_translation_result.emit(sid, text, final, generation, source)
+
     def _context_lines(self) -> list[str]:
         n = int(self.cfg.get("translate.context_lines", 3))
         return self._last_final_jp[-n:] if n > 0 else []
@@ -440,27 +480,35 @@ class Pipeline(QtCore.QThread):
         if self._stop.is_set() or not text.strip():
             return
         with self._translation_state_lock:
-            if sid in self._pending_final:
+            generation = self._translation_generation
+            mode = self._translation_mode
+            key = (generation, sid)
+            self._latest_final = (sid, text, context)
+            if key in self._pending_final:
                 return
-            self._pending_final[sid] = time.monotonic()
+            self._pending_final[key] = time.monotonic()
         self._report_translation_queue(True)
-        future = self._submit(self._trans_pool, self._run_translate_final, sid, text, context)
+        pool = self._dictionary_pool if mode == "dictionary" else self._trans_pool
+        future = self._submit(pool, self._run_translate_final, sid, text, context, generation, mode)
         def finished(_future=None):
             with self._translation_state_lock:
-                self._pending_final.pop(sid, None)
+                self._pending_final.pop(key, None)
             self._report_translation_queue(True)
         if future is None:
             finished()
         else:
             future.add_done_callback(finished)
 
-    def _run_translate_final(self, sid: str, text: str, context: list[str] | None = None) -> None:
-        self._translate_final_locked(sid, text, context)
+    def _run_translate_final(self, sid: str, text: str, context: list[str] | None = None,
+                             generation: int | None = None, mode: str | None = None) -> None:
+        self._translate_final_locked(sid, text, context, generation, mode)
 
-    def _translate_final_locked(self, sid, text, context):
-        if self._stop.is_set():
+    def _translate_final_locked(self, sid, text, context, generation=None, mode=None):
+        if generation is None:
+            generation = self.translation_generation()
+        if self._translation_obsolete(generation):
             return
-        translator = Translator(self.cfg)
+        translator = Translator(self.cfg, mode=mode or self._translation_mode)
         t0 = time.monotonic()
         error = None
         for attempt in range(2):
@@ -470,9 +518,9 @@ class Pipeline(QtCore.QThread):
                 parts.append(piece)
                 now = time.monotonic()
                 if now - last_emit[0] >= 0.04:
-                    self.sig_final_zh.emit(sid, ''.join(parts))
+                    self._publish_translation(sid, ''.join(parts), True, generation, text)
                     last_emit[0] = now
-            control = TranslationStream(delta, self._stop.is_set,
+            control = TranslationStream(delta, lambda: self._translation_obsolete(generation),
                                         seconds=max(30.0, min(90.0, len(text) * 0.6)),
                                         read_timeout=15.0)
             try:
@@ -483,34 +531,45 @@ class Pipeline(QtCore.QThread):
             except TranslationCancelled:
                 return
             except Exception as exc:
+                if self._translation_obsolete(generation):
+                    return
                 error = exc
                 # Retry the same configured service once; never silently change models.
-                if attempt or any(code in str(exc) for code in ("API Key", "余额", "无权限")):
+                if translator.mode == "dictionary" or attempt or any(code in str(exc) for code in ("API Key", "余额", "无权限")):
                     with self._translation_state_lock:
                         self._failed_translations[sid] = str(exc)
                     self.sig_translate_failed.emit(sid, str(exc))
-                    self.sig_error.emit(f"翻译失败：{exc}")
+                    self.sig_translation_error.emit(f"翻译失败：{exc}", generation)
                     return
                 if self._stop.wait(0.2):
                     return
         else:
             return
-        if self._stop.is_set():
+        if self._translation_obsolete(generation):
             return
         with self._translation_state_lock:
             self._failed_translations.pop(sid, None)
-        self.sig_final_zh.emit(sid, out)
-        self.sig_translate_info.emit({"provider": "deepseek", "seconds": round(time.monotonic() - t0, 1),
+        self._publish_translation(sid, out, True, generation, text)
+        self.sig_translate_info.emit({"provider": translator.last_provider, "seconds": round(time.monotonic() - t0, 1),
                                       "sid": sid, "usage": translator.last_usage})
 
     def _maybe_live_translate(self, now: float) -> None:
         if not self.cfg.get("translate.live", True) or not self.cfg.get("translate.enabled", True):
             return
         live = self._live
+        text = self._partial.strip()
+        with self._translation_state_lock:
+            mode = self._translation_mode
+            generation = self._translation_generation
+        if not text or text == live["text"]:
+            return
+        if mode == "dictionary":
+            # 词库随每次识别修订更新，包括短句、等长替换及缩短，不套用 AI 请求节流。
+            self._queue_live_translation(live["gen"], live["sid"], text, generation, mode, now)
+            return
         interval = int(self.cfg.get("translate.live_min_interval_ms", 1100)) / 1000.0
         min_new = int(self.cfg.get("translate.live_min_new_chars", 2))
-        text = self._partial.strip()
-        if not text or live["busy"]:
+        if live["busy"]:
             return
         if len(text) < 6:
             return  # 太短的草稿容易翻出乱码，等积累一点再翻
@@ -521,30 +580,50 @@ class Pipeline(QtCore.QThread):
         gap = max(interval, float(live.get("latency") or 0.0) * LIVE_DUTY_GAP)
         if now - live["last_req"] < gap:
             return
-        with self._translation_state_lock:
-            if self._live_task_inflight:
-                return
-            self._live_task_inflight = True
-        live["busy"] = True
-        live["last_req"] = now
-        live["text"] = text
-        gen = live["gen"]
-        sid = live["sid"]
-        if self._submit(self._live_pool, self._run_translate_live, gen, sid, text) is None:
-            with self._translation_state_lock:
-                self._live_task_inflight = False
-            live["busy"] = False
+        self._queue_live_translation(live["gen"], live["sid"], text, generation, mode, now)
 
-    def _run_translate_live(self, gen: int, sid: str, text: str) -> None:
+    def _queue_live_translation(self, gen, sid, text, generation, mode, now):
+        with self._translation_state_lock:
+            if self._translation_obsolete(generation):
+                return
+            self._live.update(busy=True, last_req=now, text=text)
+            # 每个引擎只保留最新草稿，词库加载时积累的旧文本不会依次排队。
+            self._pending_live[mode] = (gen, sid, text, generation, mode)
+            if mode in self._live_workers:
+                return
+            self._live_workers.add(mode)
+            self._live_task_inflight = True
+            pool = self._dictionary_pool if mode == "dictionary" else self._live_pool
+            if self._submit(pool, self._drain_live_translations, mode) is None:
+                self._live_workers.discard(mode)
+                self._live_task_inflight = bool(self._live_workers)
+                self._live["busy"] = False
+
+    def _drain_live_translations(self, mode):
+        while True:
+            with self._translation_state_lock:
+                task = self._pending_live.pop(mode, None)
+                if task is None or self._stop.is_set():
+                    self._live_workers.discard(mode)
+                    self._live_task_inflight = bool(self._live_workers)
+                    return
+            self._run_translate_live(*task)
+
+    def _run_translate_live(self, gen: int, sid: str, text: str,
+                            generation: int | None = None, mode: str | None = None) -> None:
+        if generation is None:
+            generation = self.translation_generation()
+        mode = mode or self._translation_mode
         shared = False          # API 可并发，草稿不必等整句
         def obsolete():
-            return (self._stop.is_set() or self._pause.is_set() or not self._active
-                    or gen != self._live["gen"] or (shared and self._has_final_pending()))
+            return (self._translation_obsolete(generation) or self._pause.is_set() or not self._active
+                    or gen != self._live["gen"] or (shared and self._has_final_pending())
+                    or (mode == "dictionary" and text != self._partial.strip()))
         acquired = False
         ran = False
         t0 = time.monotonic()
         out = ""
-        translator = Translator(self.cfg)
+        translator = Translator(self.cfg, mode=mode)
         try:
             if obsolete():
                 return
@@ -559,14 +638,14 @@ class Pipeline(QtCore.QThread):
                 parts.append(piece)
                 now = time.monotonic()
                 if now - last_emit[0] >= 0.04:
-                    self.sig_live_zh.emit(sid, ''.join(parts))
+                    self._publish_translation(sid, ''.join(parts), False, generation, text)
                     last_emit[0] = now
             control = TranslationStream(delta, obsolete, seconds=10.0, read_timeout=6.0)
             out = translator.translate(text, self._context_lines(), on_delta=control)
             control.checkpoint()
             if out and out.count("*") < 4 and "＊＊" not in out:
-                self.sig_live_zh.emit(sid, out)
-                self.sig_translate_info.emit({"provider": "deepseek", "seconds": round(time.monotonic() - t0, 1),
+                self._publish_translation(sid, out, False, generation, text)
+                self.sig_translate_info.emit({"provider": translator.last_provider, "seconds": round(time.monotonic() - t0, 1),
                                               "live": True, "usage": translator.last_usage})
         except TranslationCancelled:
             pass
@@ -576,11 +655,9 @@ class Pipeline(QtCore.QThread):
         finally:
             if acquired:
                 self._translate_gate.release()
-            with self._translation_state_lock:
-                self._live_task_inflight = False
-            if gen == self._live["gen"]:
+            if gen == self._live["gen"] and generation == self.translation_generation() and text == self._live["text"]:
                 self._live["busy"] = False
-            if ran:
+            if ran and generation == self.translation_generation():
                 spent = max(0.0, time.monotonic() - t0)
                 old = float(self._live.get("latency") or 0.0)
                 self._live["latency"] = spent if old <= 0 else round(old * 0.6 + spent * 0.4, 3)

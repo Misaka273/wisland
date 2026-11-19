@@ -2,6 +2,7 @@
 """学习服务：分词、查词、加入单词本。"""
 from __future__ import annotations
 
+import html
 import time
 
 from PySide6 import QtCore
@@ -73,15 +74,38 @@ class LearnService(QtCore.QObject):
         return toks
 
     def lookup(self, word: str, surface: str = "", reading: str = "") -> tuple[list, str]:
-        """返回 (词条, 错误信息)。"""
+        """返回 (词条, 错误信息)；后台读取已配置日中词库及原有学习词典。"""
         from . import dictionary
+        from ..services.dictionary_catalog import BUILTIN_ID, lookup_entries
+        entries, errors = [], []
+        try:
+            seen = set()
+            configured = []
+            for candidate in dict.fromkeys((word, surface, reading)):
+                if not candidate:
+                    continue
+                for item in lookup_entries(candidate):
+                    key = (item["term"], item["meaning"], item["dictionary"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    configured.append(item)
+            # 表层的自定义词义也优先于内置原形，让弹窗与字幕采用一致的覆盖顺序。
+            configured.sort(key=lambda item: item["dictionary_id"] == BUILTIN_ID)
+            for item in configured:
+                meaning = item["meaning"]
+                entries.append(dictionary.Entry(
+                    item["term"], reading, [meaning], item["dictionary"],
+                    html="<div>" + html.escape(meaning).replace("\n", "<br>") + "</div>"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
         try:
             d = dictionary.get()
-            if d.is_empty():
-                return [], "未安装词典（scripts/download_models.py --dict）"
-            return d.lookup(word, surface, reading=reading), ""
+            if not d.is_empty():
+                entries.extend(d.lookup(word, surface, reading=reading))
         except Exception as e:  # noqa: BLE001
-            return [], f"词典读取失败：{e}"
+            errors.append(str(e))
+        return entries, "" if entries or not errors else "词典读取失败：" + "；".join(errors)
 
     def has_word(self, word: str) -> bool:
         from . import wordbook

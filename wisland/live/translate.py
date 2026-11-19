@@ -108,9 +108,10 @@ def _client(base: str) -> httpx.Client:
 
 
 class Translator:
-    def __init__(self, config):
+    def __init__(self, config, mode: str | None = None):
         self.config = config
-        self.last_provider = "deepseek"
+        self.mode = "ai" if (mode or config.get("translate.mode", "dictionary")) == "ai" else "dictionary"
+        self.last_provider = "ai" if self.mode == "ai" else "dictionary"
         self.last_error = ""
         self.last_usage: dict = {}
 
@@ -125,13 +126,29 @@ class Translator:
 
     @property
     def model(self) -> str:
+        if self.mode == "dictionary":
+            return "内置日中词库"
         return str(self._resolve().get("model") or "deepseek-flash")
 
     def translate(self, text: str, context: list[str], on_delta: OnDelta = None, **_ignored) -> str:
         text = (text or "").strip()
         if not text:
             return ""
+        _checkpoint(on_delta)
+        if self.mode == "dictionary":
+            # 词库仅在后台翻译时加载，本地模式不读取平台配置、Key 或访问网络。
+            from ..services.subtitle_dictionary import LocalDictionaryTranslator
+            local = LocalDictionaryTranslator()
+            try:
+                out = local.translate(text, context=context, on_delta=on_delta)
+                _checkpoint(on_delta)
+                return out
+            finally:
+                self.last_provider = local.last_provider
+                self.last_usage = local.last_usage
+                self.last_error = local.last_error
         info = self._resolve()
+        self.last_provider = str(info.get("provider") or "ai")
         err = str(info.get("error") or "")
         if err:
             raise RuntimeError(err)

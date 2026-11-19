@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from html import escape
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -525,6 +526,58 @@ class LaunchStrip(QtWidgets.QScrollArea):
         e.accept()
 
 
+class HeadsetStatus(QtWidgets.QWidget, Themed):
+    """在主页显示耳机名称和电量；悬停可查看所有已连接设备。"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._name = ""
+        self._battery = ""
+        self.setFixedHeight(28)
+        self._hook_theme()
+        self.hide()
+
+    def set_devices(self, devices: list[dict]):
+        if not devices:
+            self.setToolTip("")
+            self.setAccessibleName("")
+            self.hide()
+            return
+        statuses = []
+        for device in devices:
+            name = str(device.get("name") or "耳机")
+            battery = device.get("battery")
+            reading = f"{battery}%" if type(battery) is int and 0 <= battery <= 100 else "电量未知"
+            statuses.append((name, reading))
+        self._name, self._battery = statuses[0]
+        if len(statuses) > 1:
+            self._name += f" +{len(statuses) - 1}"
+        details = [f"{name} · {battery}" for name, battery in statuses]
+        self.setToolTip("<p>" + "<br>".join(escape(line) for line in details) + "</p>")
+        self.setAccessibleName("；".join(details))
+        self.show()
+        self.update()
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.card())
+        p.drawRoundedRect(r, 14, 14)
+        center = Qt.AlignmentFlag.AlignVCenter
+        p.setPen(theme.text2())
+        p.setFont(icon_font(13))
+        p.drawText(QtCore.QRectF(r.x() + 8, r.y(), 16, r.height()), Qt.AlignmentFlag.AlignCenter, G.HEADPHONE)
+        p.setFont(ui_font(11.5, W.Medium, num=True))
+        battery_width = QtGui.QFontMetrics(p.font()).horizontalAdvance(self._battery)
+        p.drawText(r.adjusted(0, 0, -9, 0), center | Qt.AlignmentFlag.AlignRight, self._battery)
+        p.setPen(theme.text())
+        p.setFont(ui_font(11.5, W.Medium))
+        name_rect = r.adjusted(29, 0, -(battery_width + 16), 0)
+        name = QtGui.QFontMetrics(p.font()).elidedText(self._name, Qt.TextElideMode.ElideMiddle,
+                                                     max(0, int(name_rect.width())))
+        p.drawText(name_rect, center | Qt.AlignmentFlag.AlignLeft, name)
+
+
 class HomePage(Page):
     key, glyph, title, height = "home", G.HOME, "主页", 240
 
@@ -552,10 +605,15 @@ class HomePage(Page):
         self.launch_row = self.strip.row
         self.build_launcher()
         self.pet = PetWidget()
+        self.headsets = HeadsetStatus()
         # 播放卡贴左、四个按钮贴右，各自收窄；中间整块留给小形象
         self.media.setFixedWidth(200)
-        lay = vbox(hbox(self.media, (self.pet, 1), gw, spacing=12), self.strip, spacing=8)
+        middle = vbox((self.pet, 1), self.headsets, spacing=2)
+        lay = vbox(hbox(self.media, middle, gw, spacing=12), self.strip, spacing=8)
         self.setLayout(lay)
+
+    def set_headsets(self, devices: list[dict]):
+        self.headsets.set_devices(devices)
 
     def build_launcher(self):
         while self.launch_row.count():
@@ -705,7 +763,7 @@ class AppTile(Hoverable):
             p.drawText(count_rect, Qt.AlignmentFlag.AlignVCenter, text)
             return
         p.setFont(ui_font(22, W.Bold, num=True))
-        p.drawText(count_rect, Qt.AlignmentFlag.AlignVCenter, str(self.count))
+        p.drawText(count_rect, Qt.AlignmentFlag.AlignVCenter, str(self.count) if self.count else "0")
         p.setFont(ui_font(11))
         p.setPen(theme.text3())
         p.drawText(QtCore.QRectF(r.x() + 14, r.y() + 46, r.width() - 26, 30),

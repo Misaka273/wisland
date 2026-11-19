@@ -269,12 +269,16 @@
       "context_prompt": false
     },
     "translate": {
+      "mode": "dictionary",
       "enabled": true,
       "live": true,
       "live_min_interval_ms": 900,
       "live_min_new_chars": 4,
       "context_lines": 3
     }
+  },
+  "dictionary": {
+    "custom": []
   },
   "learn": {
     "source": ""
