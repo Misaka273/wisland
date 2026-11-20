@@ -24,7 +24,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..core.config import cfg
 from .anim import Spring, clamp, lerp, smooth
 from .compact import CompactView
-from .glass import Backdrop, exclude_from_capture
+from .glass import Backdrop
 from .nav import NavBar
 from .shape import body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
 from .theme import G, theme
@@ -1180,6 +1180,11 @@ class Island(QtWidgets.QWidget):
                 self._bd_prev = None
             if br is not None:
                 p.fillPath(path, br)
+            elif self.backdrop.remote_compatible:
+                # 远程兼容模式不循环截屏，使用当前主题的稳定底色，保留原有色调和光泽。
+                base = theme.tint()
+                base.setAlpha(255)
+                p.fillPath(path, base)
             else:
                 p.fillPath(path, QtGui.QColor(128, 128, 128, 200))
         if crossfade:
@@ -1740,13 +1745,10 @@ class Island(QtWidgets.QWidget):
         self.apply_capture_mode()
 
     def apply_capture_mode(self):
-        """参与屏幕捕获：截图 / 录屏里能看到灵动岛；毛玻璃取背景时只在那一瞬间临时排除自己。
-        不参与：一直排除（截图里看不到灵动岛）。"""
+        """同步用户的截图选择；远程兼容模式由后台检测，避免在界面线程扫描进程。"""
         hwnd = int(self.winId())
         visible = self.capture_visible()
-        exclude_from_capture(hwnd, not visible)
-        self.backdrop.hwnd = hwnd
-        self.backdrop.self_exclude = visible
+        self.backdrop.configure_capture(hwnd, visible, cfg.get("island.remote_compat", "auto"))
 
     def apply_layout_settings(self):
         """设置窗口改了吸附边 / 位置 / 显示器后重新吸附，不需要重启。"""

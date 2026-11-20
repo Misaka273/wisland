@@ -3621,7 +3621,11 @@ class SettingsWindow(QtWidgets.QWidget):
                "读取本机已安装的字体；选「默认字体」恢复内置字体栈（HarmonyOS Sans → MiSans → 微软雅黑 UI）。"
                "字体缺中文字形时，中文会自动回退到系统字体。")
         f.switch("island.exclude_from_capture", "出现在截图和录屏里",
-                 "关闭时灵动岛不会出现在截图 / 录屏中；取毛玻璃背景时会临时排除自己。", invert=True)
+                 "关闭时灵动岛不会出现在截图 / 录屏中；远程连接需要看见灵动岛时请保持开启。", invert=True)
+        f.choice("island.remote_compat", "远程连接兼容",
+                 "自动模式检测 UU 远程运行或 Windows 远程桌面，使用稳定主题背景，避免远程画面闪烁；"
+                 "UU 远程退出后恢复实时毛玻璃。使用其他远程工具时可手动开启。",
+                 [("auto", "自动（推荐）"), ("on", "始终开启"), ("off", "关闭")], width=180)
         f.number("island.blur_fps", "背景刷新率", "毛玻璃跟随身后画面的速度。越高越跟手，越费 CPU。",
                  2, 30, suffix="帧/秒")
 
