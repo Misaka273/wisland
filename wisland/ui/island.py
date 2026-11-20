@@ -1171,6 +1171,11 @@ class Island(QtWidgets.QWidget):
             prev = self.backdrop.brush_for(self._bd_prev, self._win_origin)
             if prev is not None:
                 p.fillPath(path, prev)
+            else:
+                # 首张模糊图到达时也要有完整底层，避免从空白透明帧开始交叉淡入。
+                base = theme.tint()
+                base.setAlpha(255)
+                p.fillPath(path, base)
             if br is not None:
                 p.setOpacity(base_opacity * max(0.0, fade))
                 p.fillPath(path, br)
@@ -1180,11 +1185,6 @@ class Island(QtWidgets.QWidget):
                 self._bd_prev = None
             if br is not None:
                 p.fillPath(path, br)
-            elif self.backdrop.remote_compatible:
-                # 远程兼容模式不循环截屏，使用当前主题的稳定底色，保留原有色调和光泽。
-                base = theme.tint()
-                base.setAlpha(255)
-                p.fillPath(path, base)
             else:
                 p.fillPath(path, QtGui.QColor(128, 128, 128, 200))
         if crossfade:

@@ -38,7 +38,7 @@ DEFAULTS: dict = {
         "hover_expand_ms": 120,
         "collapse_delay_ms": 320,
         "exclude_from_capture": False,  # False = 灵动岛出现在截图 / 录屏里（取背景时只临时排除自己）
-        "remote_compat": "auto",     # auto / on / off：远程连接时使用稳定背景，避免捕获画面闪烁
+        "remote_compat": "auto",     # auto / on / off：远程连接时保留毛玻璃，避免捕获画面闪烁
         "blur_fps": 8,
         "scale": 1.0,
         "default_tab": "home",

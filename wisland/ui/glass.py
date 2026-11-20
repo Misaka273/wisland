@@ -14,6 +14,8 @@ from ctypes import wintypes as W
 
 from PySide6 import QtCore, QtGui
 
+from .backdrop_capture import grab_behind_tiny
+
 WDA_EXCLUDEFROMCAPTURE = 0x11
 DOWN = 12  # 缩小倍数（越大越糊）
 
@@ -273,10 +275,11 @@ class Backdrop(QtCore.QObject):
             self._wake.clear()
             if self._stop:
                 break
-            # 两次截图之间至少隔 1/45s，避免被连续唤醒时占满 CPU
+            # 底层窗口组合采样更昂贵，远程模式最多每秒 8 次，其余模式沿用 45 次上限。
             gap = time.perf_counter() - last
-            if gap < 1 / 45:
-                time.sleep(1 / 45 - gap)
+            minimum = 1 / (8 if self.remote_compatible else 45)
+            if gap < minimum:
+                time.sleep(minimum - gap)
             with self._lock:
                 want = self._want
             if want is None:
@@ -296,26 +299,20 @@ class Backdrop(QtCore.QObject):
         with self._capture_lock:
             if generation != self._capture_generation:
                 return
-            was_remote = self._remote_compatible
             self._remote_compatible = remote
-            if remote:
-                # 保持窗口可被远端捕获，不再周期性把整个岛从捕获画面中移除。
-                # 当前 GDI 路径也会采到自身，不能简单去掉排除后继续抓屏，以免背景自反馈。
-                changed = not was_remote or self.state[0] is not None or self.rect != r
-                self._sig = None
-                self.state = (None, QtCore.QRect(r), self.luminance)
-                if changed:
-                    self.ready.emit(True)
-                return
-            if visible and hwnd:
+            if not remote and visible and hwnd:
                 self._write_affinity(hwnd, True)
         tw, th = max(2, r.width() // DOWN), max(2, r.height() // DOWN)
-        try:
-            img = grab_tiny(phys[0], phys[1], phys[2], phys[3], tw, th)
-        finally:
-            with self._capture_lock:
-                # UI 可能在抓屏期间改为永久排除；只能恢复当前配置，不能按旧快照写回可见。
-                self._write_affinity(self.hwnd, not self.self_exclude)
+        if remote:
+            # 直接组合本窗下方的窗口画面，再沿用同一套模糊；不把自己采进背景，也不临时隐藏。
+            img = grab_behind_tiny(hwnd, phys[0], phys[1], phys[2], phys[3], tw, th)
+        else:
+            try:
+                img = grab_tiny(phys[0], phys[1], phys[2], phys[3], tw, th)
+            finally:
+                with self._capture_lock:
+                    # UI 可能在抓屏期间改为永久排除；只能恢复当前配置，不能按旧快照写回可见。
+                    self._write_affinity(self.hwnd, not self.self_exclude)
         if img is None:
             return
         img = img.convertToFormat(QtGui.QImage.Format.Format_ARGB32_Premultiplied)
@@ -334,7 +331,7 @@ class Backdrop(QtCore.QObject):
 
     def covers(self, grect: QtCore.QRect) -> bool:
         tiny, rect, _ = self.state
-        return (tiny is not None or self.remote_compatible) and rect.contains(grect)
+        return tiny is not None and rect.contains(grect)
 
     @staticmethod
     def brush_for(state, window_origin: QtCore.QPoint) -> QtGui.QBrush | None:
