@@ -184,6 +184,7 @@ DEFAULTS: dict = {
     },
     "mail": {
         "interval_s": 120,
+        "verification": {"enabled": True, "poll_interval_s": 15},  # 新邮件验证码：只在点击时复制
         # IMAP 账户（首次运行自动从 Thunderbird 读取服务器和用户名）；填入授权码 / 应用专用密码后才会检查
         "imap": [],
     },

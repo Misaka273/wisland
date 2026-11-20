@@ -387,12 +387,30 @@ def main():
 
 
     # ---------------- 消息提醒 ----------------
+    def copy_mail_code(n, activity_action):
+        code = str(n.get("verification_code") or "")
+        if not code:
+            return False
+        if time.time() >= float(n.get("expires_at") or 0):
+            return False
+        QtWidgets.QApplication.clipboard().setText(code)
+        # 复制只更新当前这条验证码的反馈，不替换活动，也不改变原来的 10 秒截止时间。
+        # 旧桌面提示仍可复制，但不能覆盖后来到达的新验证码。
+        if compact.activity and compact.activity.get("on_click") is activity_action:
+            compact.update_activity(copied=True)
+            island._kick()
+        return True
+
     def on_notified(n):
         kind = n.get("kind", "other")
         glyph = module_info(kind)[1]
         body = (n.get("body") or "").strip()
         sender = (n.get("sender") or "").strip()
-        if kind == "wechat":
+        verification = kind == "mail" and bool(n.get("verification_code"))
+        if verification:
+            title = "验证码 " + n["verification_code"]
+            sub = n.get("subject") or "邮箱新邮件"
+        elif kind == "wechat":
             title = n.get("name", "微信")
             sub = f"{n['unread']} 条未读"
         elif body:
@@ -416,10 +434,18 @@ def main():
             except Exception as e:  # noqa: BLE001
                 print("[notify] 点击弹窗打开应用失败：", e)
 
-        popups.show(kind, title, sub, island.scr, open_source, coalesce=kind == "wechat")
-        island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
-                         "icon": kind_pixmap(kind),
-                         "title": title, "sub": sub, "message_kind": kind}, 4.0)
+        if verification:
+            def action():
+                return copy_mail_code(n, action)
+        else:
+            action = open_source
+        popups.show(kind, title, sub, island.scr, action, coalesce=kind == "wechat",
+                    copy_action=verification, expires_at=n.get("expires_at") if verification else None)
+        activity = {"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
+                    "icon": kind_pixmap(kind), "title": title, "sub": sub, "message_kind": kind}
+        if verification:
+            activity.update(on_click=action, expires_at=n.get("expires_at"), copy_action=True, copied=False)
+        island.activity(activity, 10.0 if verification else 4.0)
         if P["msg"].active:
             P["msg"].refresh()
 
@@ -441,6 +467,17 @@ def main():
     island.flash.connect(ctx.notify.on_flash)
     ctx.mailcheck.new_mail.connect(lambda user, n: ctx.notify._emit(
         {"kind": "mail", "name": "邮件", "source": "imap", "time": time.time()}))
+
+    def on_mail_code(item):
+        code = str(item.get("code") or "").strip()
+        if not code or time.time() >= float(item.get("expires_at") or 0):
+            return
+        ctx.notify.publish({"kind": "mail", "name": "邮件验证码", "source": "imap-code",
+                            "id": item.get("id"),
+                            "time": item.get("time", time.time()), "verification_code": code,
+                            "expires_at": item["expires_at"], "subject": item.get("subject", ""),
+                            "body": "验证码 " + code + " · 点击复制"})
+    ctx.mailcheck.verification_code.connect(on_mail_code)
 
     # ---------------- 股票 ----------------
     ctx.stocks.updated.connect(P["stock"].set_data)
@@ -570,7 +607,7 @@ def main():
             "passthrough": bool(isl.get("passthrough", False)),
             "compact": isl.get("compact_view", "clock"),
             "font": str(isl.get("font_family") or ""),
-            "mail": _sig([mail.get("interval_s"), mail.get("imap")]),
+            "mail": _sig([mail.get("interval_s"), mail.get("imap"), mail.get("verification")]),
             "clash": _sig([clash.get("config_dir"), clash.get("app")]),
             "weather": _sig([weather.get("api_key"), weather.get("units"), weather.get("lang"),
                              weather.get("interval_min"), weather.get("cities")]),

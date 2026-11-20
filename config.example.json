@@ -243,6 +243,10 @@
   },
   "mail": {
     "interval_s": 120,
+    "verification": {
+      "enabled": true,
+      "poll_interval_s": 15
+    },
     "imap": []
   },
   "live": {

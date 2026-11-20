@@ -772,15 +772,120 @@ class AppTile(Hoverable):
 
 
 class HistoryList(QtWidgets.QWidget, Themed):
+    code_copied = QtCore.Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows: list[dict] = []
+        self._copied_key = None
+        self._press_key = None
+        self._press_pos = None
+        self._hover_row = -1
+        self.setMouseTracking(True)
+        self.setAccessibleName("消息历史，验证码可点击复制")
+        self._expiry_timer = QtCore.QTimer(self, interval=1000, timeout=self._expiry_tick)
+        self._feedback_timer = QtCore.QTimer(self, singleShot=True, interval=1800, timeout=self._clear_feedback)
         self._hook_theme()
+
+    @staticmethod
+    def _code(row):
+        value = row.get("verification_code")
+        return value.strip() if isinstance(value, str) else ""
+
+    @staticmethod
+    def _expired(row):
+        try:
+            return not float(row.get("expires_at") or 0) > time.time()
+        except (TypeError, ValueError, OverflowError):
+            return True
+
+    @classmethod
+    def _row_height(cls, row):
+        return 44 if cls._code(row) else 30
+
+    @classmethod
+    def _row_key(cls, row):
+        return row.get("id"), row.get("time"), cls._code(row)
+
+    def _row_at(self, point):
+        if not self.rect().contains(point.toPoint()):
+            return -1
+        y = 0
+        for index, row in enumerate(self.rows):
+            y += self._row_height(row)
+            if point.y() < y:
+                return index
+        return -1
 
     def set_rows(self, rows):
         self.rows = rows[:30]
-        self.setFixedHeight(max(30, len(self.rows) * 30))
+        self.setFixedHeight(max(30, sum(self._row_height(row) for row in self.rows)))
+        if any(self._code(row) and not self._expired(row) for row in self.rows):
+            self._expiry_timer.start()
+        else:
+            self._expiry_timer.stop()
         self.update()
+
+    def _expiry_tick(self):
+        if not any(self._code(row) and not self._expired(row) for row in self.rows):
+            self._expiry_timer.stop()
+        self._set_hover(self._hover_row)
+        self.update()
+
+    def _clear_feedback(self):
+        self._copied_key = None
+        self.update()
+
+    def _set_hover(self, index):
+        self._hover_row = index
+        row = self.rows[index] if 0 <= index < len(self.rows) else {}
+        clickable = bool(self._code(row)) and not self._expired(row)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor)
+
+    def mouseMoveEvent(self, event):
+        index = self._row_at(event.position())
+        if index != self._hover_row:
+            self._set_hover(index)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hover(-1)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._press_key = None
+        self._press_pos = None
+        index = self._row_at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and 0 <= index < len(self.rows):
+            row = self.rows[index]
+            if self._code(row) and not self._expired(row):
+                self._press_key = self._row_key(row)
+                self._press_pos = event.position()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pressed, position = self._press_key, self._press_pos
+        self._press_key, self._press_pos = None, None
+        if event.button() != Qt.MouseButton.LeftButton or pressed is None or position is None:
+            super().mouseReleaseEvent(event)
+            return
+        index = self._row_at(event.position())
+        if (event.position() - position).manhattanLength() > QtWidgets.QApplication.startDragDistance():
+            return
+        if 0 <= index < len(self.rows):
+            row = self.rows[index]
+            if self._row_key(row) == pressed and not self._expired(row):
+                code = self._code(row)
+                QtGui.QGuiApplication.clipboard().setText(code)
+                self._copied_key = pressed
+                self._feedback_timer.start()
+                self.code_copied.emit(code)
+                self.update()
+        event.accept()
 
     def paintEvent(self, e):
         p = painter(self)
@@ -789,10 +894,16 @@ class HistoryList(QtWidgets.QWidget, Themed):
             p.setPen(theme.text3())
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "暂无")
             return
+        y = 0
         for i, r in enumerate(self.rows):
-            y = i * 30
+            height = self._row_height(r)
             kind = r.get("kind")
             col = KIND_COLORS.get(kind, KIND_COLORS["other"])
+            code = self._code(r)
+            if code:
+                self._paint_code(p, r, y, i)
+                y += height
+                continue
             pm = kind_pixmap(kind)
             if pm is not None:
                 paint_icon_chip(p, QtCore.QRectF(3, y + 6, 18, 18), pm)
@@ -822,6 +933,51 @@ class HistoryList(QtWidgets.QWidget, Themed):
             p.setPen(theme.text3())
             p.drawText(QtCore.QRectF(self.width() - 64, y, 60, 30), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                        time.strftime("%H:%M", time.localtime(r.get("time", 0))))
+            y += height
+
+    def _paint_code(self, p, row, y, index):
+        expired = self._expired(row)
+        if index == self._hover_row and not expired:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.hover())
+            p.drawRoundedRect(QtCore.QRectF(0, y + 1, self.width(), 42), 9, 9)
+        pm = kind_pixmap("mail")
+        if pm is not None:
+            paint_icon_chip(p, QtCore.QRectF(3, y + 13, 18, 18), pm)
+        else:
+            p.setFont(icon_font(14))
+            p.setPen(theme.on_color())
+            p.drawText(QtCore.QRectF(1, y + 8, 22, 30), Qt.AlignmentFlag.AlignCenter, G.MAIL)
+        p.setFont(ui_font(10.5))
+        p.setPen(theme.text3())
+        p.drawText(QtCore.QRectF(27, y + 1, 112, 18), Qt.AlignmentFlag.AlignVCenter, "邮件验证码")
+        code_font = ui_font(17, W.DemiBold, num=True)
+        code_width = QtGui.QFontMetrics(code_font).horizontalAdvance(self._code(row))
+        if code_width > 112:
+            code_font.setPixelSize(max(1, int(code_font.pixelSize() * 110 / code_width)))
+        p.setFont(code_font)
+        p.setPen(theme.text3() if expired else theme.on_color())
+        p.drawText(QtCore.QRectF(27, y + 17, 112, 25), Qt.AlignmentFlag.AlignVCenter, self._code(row))
+        p.setFont(ui_font(11.5))
+        p.setPen(theme.text2())
+        subject = str(row.get("subject") or row.get("body") or "新验证码邮件")
+        width = max(0, self.width() - 238)
+        p.drawText(QtCore.QRectF(148, y, width, 44), Qt.AlignmentFlag.AlignVCenter,
+                   QtGui.QFontMetrics(p.font()).elidedText(subject, Qt.TextElideMode.ElideRight, int(width)))
+        p.setFont(ui_font(10.5, num=True))
+        p.setPen(theme.text3())
+        p.drawText(QtCore.QRectF(self.width() - 80, y + 1, 76, 18),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                   time.strftime("%H:%M", time.localtime(row.get("time", 0))))
+        copied = self._copied_key == self._row_key(row)
+        label = "已过期" if expired else ("已复制" if copied else "点击复制")
+        button = QtCore.QRectF(self.width() - 80, y + 21, 76, 21)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.card() if expired else theme.active_pill())
+        p.drawRoundedRect(button, 8, 8)
+        p.setFont(ui_font(10.5, W.Medium))
+        p.setPen(theme.text3() if expired else theme.pill_text())
+        p.drawText(button, Qt.AlignmentFlag.AlignCenter, label)
 
 
 class MessagesPage(Page):

@@ -79,6 +79,18 @@ def _paint_kind_icon(p: QtGui.QPainter, rect: QtCore.QRectF, kind: str, a: float
     p.drawEllipse(rect.center(), rect.width() * 0.25, rect.height() * 0.25)
 
 
+def _paint_copy_pill(p: QtGui.QPainter, rect: QtCore.QRectF, copied: bool, a: float):
+    """验证码的圆角复制入口，颜色与当前主题的胶囊按钮一致。"""
+    bg = theme.active_pill()
+    bg.setAlphaF(bg.alphaF() * max(0.0, min(1.0, a)))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(bg)
+    p.drawRoundedRect(rect, 9, 9)
+    p.setFont(ui_font(10.5, W.Medium))
+    p.setPen(theme.pill_text(a))
+    p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "已复制" if copied else "复制")
+
+
 class PetFace:
     """原创小形象（极简「发光双眼」风格）。
 
@@ -525,6 +537,8 @@ class CompactView:
             a = self.activity or {}
             if a.get("type") in ("volume", "brightness"):
                 return 44, 140
+            if a.get("copy_action"):
+                return max(100, bw), 166 if a.get("sub") else 144
             return (max(80, bw), 138) if a.get("sub") else (max(72, bw), 116)
         if m == "subtitle":
             return 88, 156 + extra
@@ -555,6 +569,8 @@ class CompactView:
                 return 280, H_ACT
             fm = QtGui.QFontMetrics(ui_font(13, W.DemiBold))
             w = 70 + fm.horizontalAdvance(a.get("title", "")) + QtGui.QFontMetrics(ui_font(12)).horizontalAdvance(a.get("sub", ""))
+            if a.get("copy_action"):
+                w += 76  # 复制按钮和文字之间保留独立间距。
             return clamp(w + 24, 220, 460), H_ACT
         if m == "subtitle":
             jp = " ".join(self.sub_jp.split())
@@ -830,6 +846,8 @@ class CompactView:
             zl = _wrap_lines(QtGui.QFontMetrics(p.font()), sub, w, 3)
         d = 22
         block = d + (5 if tl else 0) + len(tl) * 11 + ((2 + len(zl) * 10.5) if zl else 0)
+        if act.get("copy_action"):
+            block += 30
         y0 = r.center().y() - block / 2
         cr = QtCore.QRectF(r.center().x() - d / 2, y0, d, d)
         color = act.get("color")
@@ -860,6 +878,11 @@ class CompactView:
             p.setPen(QtGui.QColor(sc) if sc else theme.text2(a))
             _draw_lines(p, r.x() + 4, y + len(tl) * 11 + 2, w, zl, 10.5,
                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        if act.get("copy_action"):
+            by = y + len(tl) * 11 + ((2 + len(zl) * 10.5) if zl else 0) + 6
+            bw = min(68.0, w)
+            _paint_copy_pill(p, QtCore.QRectF(r.center().x() - bw / 2, by, bw, 24),
+                             bool(act.get("copied")), a)
 
     def _v_volume(self, p, r, a, act: dict, enter: float):
         cx = r.center().x()
@@ -1145,6 +1168,11 @@ class CompactView:
         fm = QtGui.QFontMetrics(p.font())
         tw = fm.horizontalAdvance(title)
         avail = r.right() - 14 - x
+        if act.get("copy_action"):
+            button = QtCore.QRectF(r.right() - 82, cy - 13, 68, 26)
+            _paint_copy_pill(p, button, bool(act.get("copied")), a)
+            avail = max(0.0, button.left() - 8 - x)
+            p.setFont(ui_font(13, W.DemiBold))
         tc = act.get("title_color")
         p.setPen(QtGui.QColor(tc) if tc else theme.text(a))
         p.drawText(QtCore.QRectF(x, r.y(), min(tw + 2, avail), r.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,

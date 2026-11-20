@@ -3731,6 +3731,13 @@ class SettingsWindow(QtWidgets.QWidget):
         f.section("邮件检查")
         f.number("mail.interval_s", "检查间隔", "每隔多久查一次 IMAP 收件箱的未读数。",
                  30, 3600, step=30, suffix="秒")
+        f.switch("mail.verification.enabled", "提取邮件验证码",
+                 "从 IMAP 新邮件或 Outlook 通知预览提取验证码，在灵动岛和消息页显示，点击复制。")
+        f.number("mail.verification.poll_interval_s", "IMAP 验证码检查间隔",
+                 "只控制 IMAP 收件箱检查；Outlook 通知随系统通知更新检测。", 5, 300, step=5, suffix="秒")
+        f.note("Outlook 通知无需填写邮箱账户，但预览需包含完整验证码。"
+               "IMAP 仅检查已启用且填有授权码的账户，首次连接不弹出旧邮件；读取邮件不会将邮件标为已读。"
+               "验证码只在内存中显示，点击后才写入剪贴板。")
         f.custom("mail.imap", "IMAP 账户",
                  "首次运行会自动从 Thunderbird 读取服务器与用户名，填入授权码 / 应用专用密码后才会检查。"
                  "留空密码表示暂不检查该账户。",

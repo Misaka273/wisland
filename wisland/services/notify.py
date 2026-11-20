@@ -9,7 +9,8 @@
      默认不走 Windows 系统通知，也不闪任务栏，只能从浮窗识别）。
 
 微信合并为一条本地未读汇总，主窗口切到前台时清零。
-隐私：邮件和微信汇总不带发送人；QQ / 飞书 / 钉钉 可带 "sender"（toast 第一行文字）；
+隐私：邮件和微信汇总不带发送人；Outlook 验证码仅保留短码和主题，不保留完整通知预览；
+QQ / 飞书 / 钉钉 可带 "sender"（toast 第一行文字）；
 notify.body_preview 里的模块额外读取 toast 正文做预览（只在内存里，不落盘）。
 """
 from __future__ import annotations
@@ -21,6 +22,8 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
+import xml.etree.ElementTree as ET
 from ctypes import wintypes
 from pathlib import Path
 
@@ -59,6 +62,68 @@ def filetime_to_epoch(ft) -> float:
 
 _TEXT_RE = re.compile(r"<text\b[^>]*>(.*?)</text>", re.S | re.I)
 DEFAULT_BODY_PREVIEW = ("feishu", "dingtalk")
+OUTLOOK_CODE_MAX_AGE_S = 600
+
+
+def _outlook_handler(primary: str) -> dict | None:
+    """识别 Outlook 的已知通知来源，不把名称相近的第三方程序当作 Outlook。"""
+    name = str(primary or "").casefold()
+    if re.fullmatch(r"microsoft\.office\.outlook\.exe(?:\.\d+)?", name):
+        return {"kind": "mail", "name": "邮件", "open": "outlook.exe"}
+    for prefix, executable in (
+            ("microsoft.outlookforwindows", "olk.exe"),
+            ("microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail", "hxoutlook.exe"),
+            ("microsoft.outlook", "outlook.exe"), ("outlook", "outlook.exe")):
+        if name.startswith(prefix):
+            rest = name[len(prefix):]
+            if not rest or not rest[0].isalnum():
+                return {"kind": "mail", "name": "邮件", "open": executable}
+    return None
+
+
+def _outlook_verification(primary: str, payload, arrived: float) -> dict | None:
+    """只解析通知中实际暴露的可见文字，无法确认完整验证码时保持普通提醒。"""
+    if not _outlook_handler(primary) or not cfg.get("mail.verification.enabled", True):
+        return None
+    now = time.time()
+    received = min(now, arrived)
+    if received + OUTLOOK_CODE_MAX_AGE_S <= now:
+        return None
+    try:
+        if not isinstance(payload, (bytes, str)) or len(payload) > 256 * 1024:
+            return None
+        # 标准 XML 支持编码声明、CDATA 和数字实体，不加载外部实体或执行通知内容。
+        probe = payload.replace(b"\x00", b"").decode("ascii", "ignore") if isinstance(payload, bytes) else payload
+        if "<!DOCTYPE" in probe.upper() or "<!ENTITY" in probe.upper():
+            return None
+        root = ET.fromstring(payload)
+        texts = []
+        for node in root.iter():
+            if node.tag.rsplit("}", 1)[-1] != "text" or node.get("placement", "").lower() == "attribution":
+                continue
+            value = " ".join("".join(node.itertext()).split())
+            if len(value) > 4096 or len(texts) >= 8:
+                return None
+            if value:
+                texts.append(value)
+        if not texts:
+            return None
+        # Outlook 通常为发送者、主题、预览三段；两段通知则是标题、预览。
+        subject = texts[1] if len(texts) >= 3 else texts[0]
+        body = "\n".join(texts[2:] if len(texts) >= 3 else texts[1:])
+        from .mail_codes import extract_verification_code
+        code = extract_verification_code(subject, body)
+        if not code:
+            return None
+        normalized = unicodedata.normalize("NFKC", subject + "\n" + body)
+        digits = r"[ \t]*".join(re.escape(char) for char in code)
+        if (re.search(r"(?<![A-Za-z0-9])" + digits + r"\.{3}", normalized)
+                or re.search(r"\.{3}[ \t]*" + digits + r"(?![A-Za-z0-9])", normalized)):
+            return None              # 不能把通知截断的码前缀误当作完整短码。
+        return {"verification_code": code, "expires_at": received + OUTLOOK_CODE_MAX_AGE_S,
+                "subject": subject[:160]}
+    except (ET.ParseError, ValueError, TypeError):
+        return None
 
 
 def _unescape(s: str) -> str:
@@ -396,6 +461,7 @@ class NotifyService(QtCore.QObject):
         self._wechat_last_toast: float | None = None
         self._last_mail_toast = 0.0
         self._max_id: int | None = None
+        self._outlook_seen: dict[tuple, None] = {}
         self._busy = False
         self._mail_busy = False
         self._lock = threading.Lock()
@@ -746,7 +812,7 @@ class NotifyService(QtCore.QObject):
                 rest = p[len(pref):]
                 if not rest or not rest[0].isalnum():
                     return m
-        return None
+        return _outlook_handler(primary)
 
     def _tick(self):
         if not self._running:
@@ -789,7 +855,17 @@ class NotifyService(QtCore.QObject):
             (self._max_id,))
         if rows:
             self._max_id = max(int(r[0]) for r in rows)
-        return rows
+        # 通知解析在后台执行；界面线程只消费小型验证码结果。
+        prepared = []
+        enabled = "mail" in self._enabled_modules()
+        apps = cfg.get("notify.toast_apps") or {}
+        for row in rows:
+            mapped = self._map_handler(str(row[1] or ""), apps)
+            code = (_outlook_verification(str(row[1] or ""), row[4], filetime_to_epoch(row[2]))
+                    if enabled and isinstance(mapped, dict) and mapped.get("kind") == "mail"
+                    and str(row[3] or "").lower() in ("toast", "") else None)
+            prepared.append((*row, code))
+        return prepared
 
     def _on_rows(self, rows):
         self._busy = False
@@ -799,8 +875,9 @@ class NotifyService(QtCore.QObject):
             self._sync_wechat_foreground()
         apps = cfg.get("notify.toast_apps") or {}
         body_kinds = body_preview_kinds()
-        for _id, primary, arrival, ntype, payload in rows:
+        for row in rows:
             try:
+                _id, primary, arrival, ntype, payload = row[:5]
                 if str(ntype or "").lower() not in ("toast", ""):
                     continue
                 m = self._map_handler(str(primary or ""), apps)
@@ -809,6 +886,21 @@ class NotifyService(QtCore.QObject):
                 kind = m.get("kind", "other")
                 d = {"kind": kind, "name": m.get("name", kind), "source": "toast",
                      "open": m.get("open", ""), "time": filetime_to_epoch(arrival)}
+                if kind == "mail" and _outlook_handler(str(primary or "")):
+                    key = (str(primary).casefold(), str(_id))
+                    if key in self._outlook_seen:
+                        continue
+                    self._outlook_seen[key] = None
+                    if len(self._outlook_seen) > 512:
+                        del self._outlook_seen[next(iter(self._outlook_seen))]
+                    if "mail" in self._enabled_modules() and cfg.get("mail.verification.enabled", True):
+                        code = row[5] if len(row) > 5 else _outlook_verification(
+                            str(primary or ""), payload, d["time"])
+                        if code and code["expires_at"] > time.time():
+                            d.update(code, name="Outlook 验证码", id="outlook:" + str(_id))
+                            d["body"] = "验证码 " + code["verification_code"] + " · 点击复制"
+                            self._emit(d)
+                            continue
                 if kind == "wechat":
                     self._emit(d)
                     continue

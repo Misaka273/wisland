@@ -311,6 +311,8 @@ class Island(QtWidgets.QWidget):
         self._press: QtCore.QPointF | None = None
         self._press_g: QtCore.QPointF | None = None
         self._press_t0 = 0.0
+        self._action_click_until = 0.0
+        self._press_action = None
         self._pending_expand = False
         self._fs_hidden = False
         self._prev_fg = None
@@ -1303,6 +1305,7 @@ class Island(QtWidgets.QWidget):
             self._press = None
             self._press_g = None
             self._press_t0 = 0.0
+            self._press_action = None
         if self._fs_hidden or self.mode != "anchored":
             self._hover_since = self._out_since = None
             return
@@ -1327,12 +1330,16 @@ class Island(QtWidgets.QWidget):
                 self.poke.to(0.0, 300, 0.22)          # 欠阻尼：弹回时会外鼓几下
                 self._kick()
         on_btn = inside and self._on_play_button(QtCore.QPointF(QtGui.QCursor.pos()) - QtCore.QPointF(self._win_origin))
+        on_action = inside and self._on_activity_action(
+            QtCore.QPointF(QtGui.QCursor.pos()) - QtCore.QPointF(self._win_origin))
+        self.setCursor(Qt.CursorShape.PointingHandCursor if on_action and not self.passthrough()
+                       else Qt.CursorShape.ArrowCursor)
         hv = 1.0 if on_btn and not self.passthrough() else 0.0
         if abs(self.compact.play_hover - hv) > 0.01:
             self.compact.play_hover += (hv - self.compact.play_hover) * 0.5
             self._kick()
-        if on_btn and not self.expanded:
-            self._hover_since = None              # 在播放键上停留不展开
+        if (on_btn or on_action) and not self.expanded:
+            self._hover_since = None              # 播放键或验证码操作区停留时不展开
             return
         if inside and self.passthrough():
             inside = False                        # 可穿透：鼠标视为不在灵动岛上（只响应右键）
@@ -1370,6 +1377,8 @@ class Island(QtWidgets.QWidget):
             self._press = e.position()
             self._press_g = e.globalPosition()
             self._press_t0 = time.monotonic()
+            self._press_action = (self.compact.activity.get("on_click")
+                                  if self._on_activity_action(e.position()) else None)
         elif e.button() == Qt.MouseButton.RightButton:
             self.menu_requested.emit(e.globalPosition().toPoint())
 
@@ -1382,6 +1391,7 @@ class Island(QtWidgets.QWidget):
             self._press = None
             self._press_g = None
             self._press_t0 = 0.0
+            self._press_action = None
             self.begin_drag(QtGui.QCursor.pos())
 
     def _on_play_button(self, local: QtCore.QPointF) -> bool:
@@ -1389,20 +1399,39 @@ class Island(QtWidgets.QWidget):
         return (r is not None and not self.expanded and self.compact.mode() == "media"
                 and r.adjusted(-6, -8, 6, 8).contains(local))
 
+    def _on_activity_action(self, local: QtCore.QPointF) -> bool:
+        if self.expanded or self.compact.mode() != "activity" or not self.body.contains(local):
+            return False
+        activity = self.compact.activity or {}
+        return (callable(activity.get("on_click"))
+                and time.time() < float(activity.get("expires_at") or 0))
+
     def mouseReleaseEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         press, t0 = self._press, self._press_t0
+        press_action, self._press_action = self._press_action, None
         self._press = None
         self._press_g = None
         self._press_t0 = 0.0
         if press is None:
+            return
+        if press_action is not None:
+            # 新验证码到达可能替换提示，只能执行按下时仍对应的那一条，不能误复制后来的码。
+            if ((time.monotonic() - t0) * 1000 < LONG_PRESS_MS
+                    and self._on_activity_action(press) and self._on_activity_action(e.position())
+                    and self.compact.activity.get("on_click") is press_action):
+                self._click_timer.stop()
+                self._action_click_until = time.monotonic() + QtWidgets.QApplication.doubleClickInterval() / 1000.0
+                press_action()
             return
         if self._on_play_button(e.position()) and self._on_play_button(press):
             self.play_pause_requested.emit()
             return
         if (time.monotonic() - t0) * 1000 >= LONG_PRESS_MS:
             return                                     # 长按松手：不展开
+        if self._on_activity_action(press) or self._on_activity_action(e.position()):
+            return
         # snap 期间的点击先排队，落位后由 _single_click 补展开
         if self.mode in ("anchored", "snap") and not self.expanded and self.expand_mode() != "never":
             self._click_timer.start(QtWidgets.QApplication.doubleClickInterval())
@@ -1418,6 +1447,14 @@ class Island(QtWidgets.QWidget):
             self._pending_expand = True   # 吸附动画还没结束：等落位后再展开，别把这次点击丢掉
 
     def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and (self._on_activity_action(e.position())
+                or time.monotonic() < self._action_click_until):
+            self._click_timer.stop()
+            self._press = None
+            self._press_g = None
+            self._press_t0 = 0.0
+            self._press_action = None
+            return
         if e.button() == Qt.MouseButton.LeftButton and self._on_play_button(e.position()):
             self.play_pause_requested.emit()       # 快速连点播放键：当作第二次点击，不切换长关
             return
