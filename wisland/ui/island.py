@@ -26,7 +26,7 @@ from .anim import Spring, clamp, lerp, smooth
 from .compact import CompactView
 from .glass import Backdrop
 from .nav import NavBar
-from .shape import body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
+from .shape import anchored_path, body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
 from .theme import G, theme
 from .zorder import foreign_topmost_blockers, nearest_free_center, to_logical, to_physical
 
@@ -705,10 +705,20 @@ class Island(QtWidgets.QWidget):
         self.neck_s.snap(0)
 
     # ================================================================ 每帧
+    def _set_frame_interval(self, interval: int) -> None:
+        # 活跃 QTimer 设置相同间隔也会重启；只在切换帧率时调整。
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
+
     def _kick(self):
         if not self.timer.isActive():
+            self._set_frame_interval(16)
             self._last = time.perf_counter()
             self.timer.start()
+        elif self.mode != "anchored" or not (self.sw.rest and self.sh.rest and self.poke.rest
+                                             and self.hug.rest and self._avoid.rest):
+            # 展开、拖动、按压与贴边/让位形变开始时，立即恢复动画帧率。
+            self._set_frame_interval(16)
 
     def _needs_frames(self) -> bool:
         if time.perf_counter() < self._breath_t1:
@@ -825,12 +835,13 @@ class Island(QtWidgets.QWidget):
             self._log_geometry_error(e)
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
-            self.timer.setInterval(16)
-        elif self.mode == "anchored" and self.sw.rest and self.sh.rest and not self.expanded:
+            self._set_frame_interval(16)
+        elif (self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest
+              and self.hug.rest and self._avoid.rest and not self.expanded):
             # 只有常态动画：表情 / 音乐律动 / 提醒时 60fps，空闲（只有圆角呼吸）时 30fps
-            self.timer.setInterval(16 if self.compact.busy() else 33)
+            self._set_frame_interval(16 if self.compact.busy() else 33)
         else:
-            self.timer.setInterval(16)
+            self._set_frame_interval(16)
 
     # ================================================================ 形状计算
     def _nearest_edge(self, body: QtCore.QRectF) -> tuple[str, float]:
@@ -922,7 +933,8 @@ class Island(QtWidgets.QWidget):
             wx = int(clamp(round(c.x() - WIN_W / 2), sg.left(), sg.right() + 1 - WIN_W))
             wy = int(clamp(round(c.y() - WIN_H / 2), sg.top(), sg.bottom() + 1 - WIN_H))
         origin = QtCore.QPoint(wx, wy)
-        if origin != self._win_origin or force:
+        # 系统或远程显示环境可能从外部移动实际窗口；缓存未变也要按配置锚点纠正。
+        if origin != self._win_origin or self.pos() != origin or force:
             self._win_origin = origin
             self.move(origin)
         off = QtCore.QPointF(-wx, -wy)
@@ -1015,7 +1027,13 @@ class Island(QtWidgets.QWidget):
         else:
             body_p = body_path(lbody, radii)
         path = body_p
-        if neck is not None and not neck.isEmpty():
+        depth = h if self.edge in ("top", "bottom") else w
+        if (self.mode == "anchored" and self.neck_edge == self.edge and gap_n < 1e-6
+                and self.neck_s.rest and abs(self.neck_s.x - 1) < 1e-6
+                and speed <= 30 and not playing_wave and not poking
+                and depth >= base_r + fillet):
+            path = anchored_path(lbody, self.edge, fillet, base_r)
+        elif neck is not None and not neck.isEmpty():
             path = path.united(neck)
         for d in self.drips:
             e = d["edge"]
@@ -1578,7 +1596,8 @@ class Island(QtWidgets.QWidget):
         """按给定本体尺寸沿吸附边找一个能放下本体的空档中心（逻辑 px）。"""
         lo, hi = self._along_range(self.edge, w, h)
         need = (w if self.edge in ("top", "bottom") else h) + 2 * EDGE_MARGIN + AVOID_GAP
-        return nearest_free_center(lo, hi, need, preferred, blocked)
+        # _along_range 已经是合法中心范围；空档算法需要边界，不能再重复扣一次半宽。
+        return nearest_free_center(lo - need / 2, hi + need / 2, need, preferred, blocked)
 
     def _avoid_offset(self, blocked) -> float | None:
         """需要沿吸附边让开的偏移：没有遮挡返回 0，找不到能容纳本体的空位返回 None。"""
@@ -1630,6 +1649,8 @@ class Island(QtWidgets.QWidget):
                 # 有遮挡但配置位置本来就放得下（目标偏移≈0）不算"应让位"，避免误挡自救
                 self._mark_avoid_verdict("move" if (blocked and abs(target) > 0.5) else None, now)
             want_move = abs(target) > 0.5
+            if not want_move:
+                target = 0.0
             if want_move:
                 # 「应让位」连续次数只按这个布尔递增：遮挡物一直在动、目标偏移每拍变几十像素也不会清零
                 self._avoid_home_streak = 0
@@ -1644,8 +1665,9 @@ class Island(QtWidgets.QWidget):
                 ready = self._avoid_home_streak >= AVOID_CONFIRM
             if not ready:
                 return
-            # 目标偏移用容差比较：已经在目标附近（或已到位）就不因 1~2px 抖动重复挪
-            if abs(target - self._avoid.target) < AVOID_BUCKET:
+            # 让位时忽略小幅抖动，回位必须真正归零，否则小于 24px 的偏移会永久残留。
+            tolerance = AVOID_BUCKET if want_move else 0.01
+            if abs(target - self._avoid.target) < tolerance:
                 return
             if (now - self._avoid_acted) * 1000.0 < AVOID_ACT_MS:
                 return
@@ -1857,6 +1879,12 @@ class Island(QtWidgets.QWidget):
         self._prev_fg = None
 
     # ================================================================ 原生：热键、闪烁、样式
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        # 展开后动画可能已经停表；外部挪窗也要唤醒一帧，才能执行锚点校正。
+        if getattr(self, "mode", None) == "anchored" and self.pos() != self._win_origin:
+            self._kick()
+
     def showEvent(self, e):
         super().showEvent(e)
         hwnd = int(self.winId())

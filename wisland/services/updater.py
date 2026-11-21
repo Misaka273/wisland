@@ -156,7 +156,9 @@ def _app_root() -> Path:
 
 
 def current_version() -> str:
-    """当前运行版本：读仓库根目录 VERSION，读不到就退回包内常量。"""
+    """打包版读取编译常量；源码版读取仓库 VERSION，缺失时退回包内常量。"""
+    if getattr(sys, "frozen", False):
+        return _clean_version(APP_VERSION) or APP_VERSION
     return _version_from_root(_app_root()) or _clean_version(APP_VERSION) or APP_VERSION
 
 

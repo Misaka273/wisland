@@ -77,7 +77,7 @@ STARTUP_MAX_ATTEMPTS = 3                  # 启动自愈最多尝试次数，超
 STARTUP_ABANDON_SECONDS = 24 * 3600.0     # pending 超过 24 小时仍无法恢复就放弃自动恢复
 
 # 允许 best-effort 更新的说明文件（失败只记日志，绝不触发回滚）
-# VERSION 也要跟上：_installed_version() 先读 VERSION，漏了会一直读到 exe 里的旧版本号
+# VERSION 仅兼容旧更新包；版本识别优先读取 exe 内置资源，新包无需分发该文件。
 DOC_FILES = ("README.md", "LICENSE", "config.example.json", "运行说明.md", "VERSION")
 
 # 备份后缀：<name>.old-<version>-<YYYYMMDD-HHMMSS>[-序号]
@@ -320,11 +320,11 @@ def _exe_file_version(path: Path) -> str | None:
 
 
 def _installed_version(root: Path) -> str:
-    """当前安装版本：VERSION → exe 的 FileVersion → 编译进 exe 的常量。"""
-    version = _version_from_dir(root)
+    """当前安装版本：exe 的 FileVersion → 旧包 VERSION → 编译进 exe 的常量。"""
+    version = _clean_version(_exe_file_version(Path(root) / "wisland.exe") or "")
     if version:
         return version
-    version = _clean_version(_exe_file_version(Path(root) / "wisland.exe") or "")
+    version = _version_from_dir(root)
     if version:
         return version
     return _clean_version(APP_VERSION) or APP_VERSION
@@ -676,11 +676,11 @@ def _ensure_free_space(path: Path, zip_size: int) -> None:
 
 
 def package_version(stage: Path) -> str:
-    """读取更新包版本：stage 根 / ``_internal`` 的 VERSION，否则读 exe 资源。"""
-    version = _version_from_dir(stage)
+    """读取更新包版本：优先 exe 内置资源，兼容旧包根 / ``_internal`` 的 VERSION。"""
+    version = _clean_version(_exe_file_version(Path(stage) / "wisland.exe") or "")
     if version:
         return version
-    version = _clean_version(_exe_file_version(Path(stage) / "wisland.exe") or "")
+    version = _version_from_dir(stage)
     if version:
         return version
     raise UpdateError(
