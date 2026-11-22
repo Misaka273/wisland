@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -31,6 +32,9 @@ VERSION_URL = "https://cnb.cool/shiroki.live/wisland-zus/-/git/raw/main/VERSION"
 INIT_URL = "https://cnb.cool/shiroki.live/wisland-zus/-/git/raw/main/wisland/__init__.py"
 ARCHIVE_URL = "https://cnb.cool/shiroki.live/wisland-zus/-/git/archive/main.zip"
 REPO_URL = "https://cnb.cool/shiroki.live/wisland-zus"
+# 发布线页面（匿名没有可调用的 JSON API，只能解析 SSR 页面）
+RELEASES_URL = REPO_URL + "/-/releases"
+TAGS_URL = REPO_URL + "/-/tags"
 
 USER_AGENT = f"wisland/{APP_VERSION} updater"
 
@@ -70,6 +74,9 @@ PROTECTED_PATHS = (
 _VERSION_RE = re.compile(r"^[vV]?\s*(\d+(?:\.\d+)*)")
 _VERSION_LINE_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)$")
 _INIT_VERSION_RE = re.compile(r"""__version__\s*=\s*['"]([^'"]+)['"]""")
+# 发布 / 标签页里的两种写法：锚点 href="…/releases/tag/V1.6.8" 与内联数据 "refs/tags/V1.6.8"。
+# 要求至少一个点，`promo-v3-voice` 这类非版本标签天然不会命中。
+_RELEASE_TAG_RE = re.compile(r"(?:releases/tag/|refs/tags/)[vV]?(\d+(?:\.\d+)+)")
 _NETWORK_ERROR = "网络连接失败，请检查网络或代理设置。"
 _VERSION_ERROR = "无法读取新版本号，请检查网络或代理。"
 
@@ -106,6 +113,24 @@ def _clean_version(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _parse_version_line(text: str) -> str | None:
+    """宽松解析版本文件：取首个非空行，返回其中的数字核心。
+
+    允许 ``v1.6.11`` / ``1.6.11-beta`` / ``1.6.11+build.7`` / ``1.6.11 # 2026-11-22``
+    这类写法；数字核心至少要带一个小数点（``1.6`` / ``1.6.11``），这样
+    ``404 Not Found`` 这类纯文本错误页、HTML 错误页都只会被判为“读不到”。
+    """
+    for line in str(text or "").splitlines():
+        s = line.strip().lstrip("\ufeff").strip()
+        if not s:
+            continue
+        m = _VERSION_RE.match(s)
+        if not m or "." not in m.group(1):
+            return None
+        return m.group(1)
+    return None
+
+
 def version_tuple(text: str) -> tuple[int, ...]:
     """把版本字符串转成可比较的元组。
 
@@ -127,18 +152,45 @@ def is_newer(a: str, b: str) -> bool:
     return version_tuple(a) > version_tuple(b)
 
 
+def _canonical_tuple(text: str) -> tuple[int, ...]:
+    """裁掉末尾 0 后的版本元组：``1.6.10`` 与 ``1.6.10.0`` 判为同一版本。"""
+    parts = list(version_tuple(text))
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def version_relation(a: str, b: str) -> str:
+    """按统一口径比较两个版本号，返回 ``"newer"`` / ``"same"`` / ``"older"``。
+
+    比较前裁掉末尾 0，因此 ``1.6.10`` 与 ``1.6.10.0`` 视为同一版本；
+    ``version_tuple()`` 的既有语义（``1.6 < 1.6.0``）保持不变，其它调用不受影响。
+    """
+    ta, tb = _canonical_tuple(a), _canonical_tuple(b)
+    if ta > tb:
+        return "newer"
+    if ta < tb:
+        return "older"
+    return "same"
+
+
+def same_version(a: str, b: str) -> bool:
+    """两个版本号是否等价（裁末尾 0 后相等）。"""
+    return version_relation(a, b) == "same"
+
+
 def _version_from_root(root: Path) -> str | None:
     """从仓库根目录读取版本号：优先 VERSION，其次 wisland/__init__.py。"""
     root = Path(root)
     version_file = root / "VERSION"
     if version_file.is_file():
         try:
-            first = version_file.read_text(encoding="utf-8-sig").splitlines()[0].strip()
-        except (OSError, IndexError):
-            first = ""
-        m = _VERSION_LINE_RE.match(first)
-        if m:
-            return m.group(1)
+            text = version_file.read_text(encoding="utf-8-sig")
+        except OSError:
+            text = ""
+        version = _parse_version_line(text)
+        if version:
+            return version
     init_file = root / "wisland" / "__init__.py"
     if init_file.is_file():
         try:
@@ -168,17 +220,34 @@ def can_self_update() -> bool:
 
 
 # ==================================================================== 网络
-def _client(proxy: str | None = None, timeout: float = 12.0) -> httpx.Client:
-    """创建更新器专用的 httpx 客户端。"""
+# CNB 走 CDN 分发，版本元数据一旦命中旧缓存就会把新版号读成旧版号（“假最新”），
+# 因此版本检查请求一律加时间戳参数并显式禁用缓存。
+_META_HEADERS = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+
+
+def _client(proxy: str | None = None, timeout: float = 12.0,
+            headers: dict | None = None) -> httpx.Client:
+    """创建更新器专用的 httpx 客户端；``headers`` 覆盖默认请求头的同名项。"""
+    merged = {"User-Agent": USER_AGENT}
+    if headers:
+        merged.update(headers)
     kwargs: dict = {
         "follow_redirects": True,
         "trust_env": True,
         "timeout": timeout,
-        "headers": {"User-Agent": USER_AGENT},
+        "headers": merged,
     }
     if proxy:
         kwargs["proxy"] = proxy            # httpx 0.28 使用 proxy=，不是 proxies=
     return httpx.Client(**kwargs)
+
+
+def _bust(url: str) -> str:
+    """给 URL 的 query 补一个毫秒时间戳，绕开 CDN / 系统代理的旧缓存。"""
+    parts = urllib.parse.urlsplit(url)
+    stamp = f"t={int(time.time() * 1000)}"
+    query = f"{parts.query}&{stamp}" if parts.query else stamp
+    return urllib.parse.urlunsplit(parts._replace(query=query))
 
 
 def _system_proxy() -> str | None:
@@ -191,59 +260,161 @@ def _system_proxy() -> str | None:
         return None
 
 
-def _get_bytes(url: str, timeout: float) -> tuple[int, bytes]:
-    """GET 一个文本接口；直连网络失败时用系统代理重试一次。"""
+def _lower_headers(headers) -> dict[str, str]:
+    """把响应头转成小写键的普通字典；取不到时返回空字典。"""
     try:
-        with _client(timeout=timeout) as client:
+        items = list(headers.items())
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    try:
+        return {str(k).lower(): str(v) for k, v in items}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _get_bytes(url: str, timeout: float,
+               headers: dict | None = None) -> tuple[int, dict[str, str], bytes]:
+    """GET 一个文本接口；直连网络失败时用系统代理重试一次。
+
+    返回 ``(状态码, 小写化的响应头, 正文)``，调用方需要靠响应头读取 ``x-repo-commit``。
+    """
+    try:
+        with _client(timeout=timeout, headers=headers) as client:
             resp = client.get(url)
-            return resp.status_code, resp.content
+            return resp.status_code, _lower_headers(resp.headers), resp.content
     except (httpx.HTTPError, OSError):
         proxy = _system_proxy()
         if proxy:
             try:
-                with _client(proxy=proxy, timeout=timeout) as client:
+                with _client(proxy=proxy, timeout=timeout, headers=headers) as client:
                     resp = client.get(url)
-                    return resp.status_code, resp.content
+                    return resp.status_code, _lower_headers(resp.headers), resp.content
             except (httpx.HTTPError, OSError):
                 pass
         raise UpdateError(_NETWORK_ERROR) from None
 
 
+def _read_remote_version(url: str, source: str, timeout: float) -> tuple[str | None, str]:
+    """读取一个线上版本来源，返回 ``(版本号, commit)``；读不到时版本号为空字符串。"""
+    status, headers, body = _get_bytes(_bust(url), timeout, headers=_META_HEADERS)
+    if status in (404, 410):
+        return None, ""
+    if status != 200:
+        raise UpdateError(f"读取新版本号失败（HTTP {status}），请稍后重试。")
+
+    text = body.decode("utf-8-sig", errors="replace")
+    if source == "VERSION":
+        version = _parse_version_line(text)
+    else:
+        m = _INIT_VERSION_RE.search(text)
+        version = _clean_version(m.group(1)) if m else None
+    if not version:
+        return None, ""
+    return version, headers.get("x-repo-commit", "") or ""
+
+
+def fetch_latest_info(version_url: str = VERSION_URL, init_url: str = INIT_URL,
+                      timeout: float = 12.0, release_line: bool = True) -> dict:
+    """读取线上最新版本信息：``{"version", "commit", "source", "release"}``。
+
+    ``VERSION`` 与 ``wisland/__init__.py`` 都会读一次（各自带时间戳参数与禁缓存请求头），
+    两个都读成功时取较高者：只改一处时不会被旧的那个掩盖成“已是最新”。
+    ``release_line=False`` 时不请求发布页、``release`` 返回空字符串（源码更新流程用）。
+    """
+    found: list[tuple[str, str, str]] = []      # (版本, commit, 来源)
+    problem: UpdateError | None = None          # 两个来源都没读到时用它报错
+    for url, source in ((version_url, "VERSION"), (init_url, "init")):
+        try:
+            version, commit = _read_remote_version(url, source, timeout)
+        except UpdateError as exc:
+            if str(exc) == _NETWORK_ERROR and not found:
+                # 网络本身不通时再试另一个地址只会让用户多等一倍超时时间。
+                raise UpdateError(_VERSION_ERROR) from None
+            # 另一个来源已经读到版本时忽略这次失败，两个都没读到时再报错。
+            problem = problem or exc
+            continue
+        if version:
+            found.append((version, commit, source))
+
+    if not found:
+        if problem is not None:
+            raise problem
+        # 不把一堆英文异常直接丢给用户；统一提示。
+        raise UpdateError(_VERSION_ERROR)
+
+    best = found[0]
+    for item in found[1:]:
+        if _canonical_tuple(item[0]) > _canonical_tuple(best[0]):
+            best = item
+    version, commit, source = best
+
+    try:
+        current = current_version()
+    except Exception:      # noqa: BLE001 - 日志失败不能影响检查结果
+        current = ""
+    note = f" ({commit[:7]})" if commit else ""
+    print(f"[updater] 检查更新：CNB main v{version}{note} / 当前 v{current}")
+
+    # 发布线只是附加信息：读不到（含页面结构变化）就降级，不影响版本号与报错路径。
+    # release_line=False 时完全不请求发布页（源码更新流程用不到发布号，不陪跑）。
+    release = ""
+    if release_line:
+        try:
+            release = fetch_latest_release(timeout=min(timeout, 8.0)) or ""
+        except Exception:      # noqa: BLE001 - 发布线异常绝不能影响版本检查
+            release = ""
+    return {"version": version, "commit": commit, "source": source, "release": release}
+
+
 def fetch_latest_version(version_url: str = VERSION_URL, init_url: str = INIT_URL,
                          timeout: float = 12.0) -> str:
-    """读取线上最新版本号；仅 VERSION 返回 404 / 内容非法时才回退 __init__.py。"""
+    """读取线上最新版本号（保留原接口，内部走 :func:`fetch_latest_info`）。
+
+    更新流程只用版本号，``release_line=False`` 不请求发布页。
+    """
+    return fetch_latest_info(version_url=version_url, init_url=init_url,
+                             timeout=timeout, release_line=False)["version"]
+
+
+# ==================================================================== 发布线
+def _release_versions(url: str, timeout: float) -> tuple[bool, list[str]]:
+    """下载一个发布 / 标签页面，返回 ``(是否成功加载, 命中的版本号列表)``。
+
+    网络失败、非 200、超时都算“加载失败”，由调用方直接降级。
+    """
     try:
-        status, body = _get_bytes(version_url, timeout)
-    except UpdateError:
-        # 网络本身不通时再试另一个地址只会让用户多等一倍超时时间。
-        raise UpdateError(_VERSION_ERROR) from None
-
-    if status == 200:
+        status, _headers, body = _get_bytes(_bust(url), timeout, headers=_META_HEADERS)
+        if status != 200:
+            return False, []
         text = body.decode("utf-8-sig", errors="replace")
-        first = text.splitlines()[0].strip() if text.splitlines() else ""
-        m = _VERSION_LINE_RE.match(first)
-        if m:
-            return m.group(1)
-    elif status not in (404, 410):
-        raise UpdateError(f"读取新版本号失败（HTTP {status}），请稍后重试。")
+        return True, _RELEASE_TAG_RE.findall(text)
+    except Exception:      # noqa: BLE001 - 发布线只是附加信息，任何异常都降级
+        return False, []
 
-    # VERSION 缺失或内容不可解析：回退到 wisland/__init__.py 的 __version__
-    try:
-        status, body = _get_bytes(init_url, timeout)
-    except UpdateError:
-        raise UpdateError(_VERSION_ERROR) from None
-    if status == 200:
-        text = body.decode("utf-8-sig", errors="replace")
-        m = _INIT_VERSION_RE.search(text)
-        if m:
-            version = _clean_version(m.group(1))
-            if version:
-                return version
-    elif status not in (404, 410):
-        raise UpdateError(f"读取新版本号失败（HTTP {status}），请稍后重试。")
 
-    # 不把一堆英文异常直接丢给用户；统一提示。
-    raise UpdateError(_VERSION_ERROR)
+def fetch_latest_release(timeout: float = 10.0) -> str | None:
+    """读取 CNB 最新发布号；读不到返回 None，绝不抛异常。
+
+    匿名没有可调用的 JSON API，只能解析 SSR 页面：先看 releases 页；
+    只有 releases 页**成功加载但没有命中版本号**时才退到 tags 页，
+    页面本身请求失败就直接降级，避免叠加两轮超时。
+    """
+    loaded, versions = _release_versions(RELEASES_URL, timeout)
+    if not loaded:
+        print("[updater] 检查更新：发布线读取失败，已降级")
+        return None
+    if not versions:
+        _loaded, versions = _release_versions(TAGS_URL, timeout)
+    if not versions:
+        print("[updater] 检查更新：发布线读取失败，已降级")
+        return None
+
+    best = versions[0]
+    for item in versions[1:]:
+        if _canonical_tuple(item) > _canonical_tuple(best):
+            best = item
+    print(f"[updater] 检查更新：CNB 最新发布 V{best}")
+    return best
 
 
 # ==================================================================== 下载
@@ -609,7 +780,6 @@ def apply_update(root: Path, stage: Path, expected_version: str | None = None,
     stage_version = _version_from_root(stage)
     if not stage_version:
         raise UpdateError("更新包没有有效的版本号（VERSION 或 wisland/__init__.py）。")
-    stage_tuple = version_tuple(stage_version)
 
     # 允许压缩包不带 VERSION（旧版本仓库常见）；用 __init__.py 里的版本补一份，
     # 这样根目录 VERSION 也会跟随更新，重启后 current_version() 不会还是旧版本。
@@ -621,8 +791,7 @@ def apply_update(root: Path, stage: Path, expected_version: str | None = None,
             raise UpdateError(f"无法写入更新包版本文件：{exc.strerror or exc}") from None
 
     if expected_version:
-        expected_tuple = version_tuple(expected_version)
-        if stage_tuple < expected_tuple:
+        if version_relation(stage_version, expected_version) == "older":
             raise UpdateError(f"更新包版本 {stage_version} 低于线上最新版本 "
                               f"{expected_version}，请重新下载。")
 
@@ -738,7 +907,7 @@ def _run_update_locked(root: Path, cancel: threading.Event | None, progress,
     _check_cancel(cancel)
 
     old_version = _version_from_root(root) or current_version()
-    if version_tuple(remote_version) < version_tuple(old_version):
+    if version_relation(remote_version, old_version) == "older":
         raise UpdateError(f"新版本 {remote_version} 低于当前版本 {old_version}，已取消更新。")
 
     updates_dir = root / "data" / "updates"

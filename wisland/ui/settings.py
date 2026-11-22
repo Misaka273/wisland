@@ -2544,7 +2544,7 @@ class UpdatePanel(QtWidgets.QWidget):
         self.current_tag.setObjectName("currentVersionTag")
         info.addWidget(self.current_tag)
         info.addSpacing(16)
-        info.addWidget(TLabel("新版本", 11.5, W.Normal, "hint"))
+        info.addWidget(TLabel("最新版本", 11.5, W.Normal, "hint"))
         self.remote_label = TLabel("尚未检查", 12, W.DemiBold, "title")
         self.remote_label.setObjectName("remoteVersionLabel")
         info.addWidget(self.remote_label)
@@ -2634,7 +2634,7 @@ class UpdatePanel(QtWidgets.QWidget):
         """磁盘版本比正在运行的版本新：说明上次已经替换，只差重启。"""
         try:
             disk = updater.current_version()
-            if updater.version_tuple(disk) > updater.version_tuple(self._running):
+            if updater.version_relation(disk, self._running) == "newer":
                 self._enter_pending(disk)
         except updater.UpdateError:
             pass
@@ -2711,15 +2711,14 @@ class UpdatePanel(QtWidgets.QWidget):
             return False
         if not self._remote:
             return False
-        if self._packaged:
-            try:
-                return updater.version_tuple(self._remote) > updater.version_tuple(self._running)
-            except updater.UpdateError:
-                return False
         try:
-            return updater.version_tuple(self._remote) >= updater.version_tuple(self._running)
+            relation = updater.version_relation(self._remote, self._running)
         except updater.UpdateError:
             return False
+        if self._packaged:
+            return relation == "newer"
+        # 源码版同版本也允许“重新下载并覆盖”
+        return relation in ("newer", "same")
 
     # ---- 检查更新 ----
     def check(self):
@@ -2739,53 +2738,76 @@ class UpdatePanel(QtWidgets.QWidget):
         self.download_btn.setEnabled(False)
         self.check_btn.set_variant("ghost")
         self.download_btn.set_variant("ghost")
-        run_bg(updater.fetch_latest_version, on_done=self._checked,
+        run_bg(updater.fetch_latest_info, on_done=self._checked,
                on_error=self._check_failed)
 
-    def _checked(self, version):
+    def _checked(self, info):
         if not self._alive or self._pending:
             return
         self._checking = False
+        commit = ""
+        release = ""
+        if isinstance(info, dict):              # 新接口：{"version", "commit", "source", "release"}
+            remote = str(info.get("version") or "").strip()
+            commit = str(info.get("commit") or "").strip()
+            release = str(info.get("release") or "").strip()
+        else:                                   # 兼容旧调用：直接传版本字符串
+            remote = str(info or "").strip()
         try:
-            remote = str(version or "").strip()
-            remote_t = updater.version_tuple(remote)
-            current_t = updater.version_tuple(self._running)
+            relation = updater.version_relation(remote, self._running)
         except updater.UpdateError:
             self._check_failed(updater.UpdateError("新版本号格式不正确，请稍后重试。"))
             return
         self._remote = remote
-        self.remote_label.setText(f"v{remote}")
+        # 右侧字段显示 CNB 发布号（大写 V，与 CNB tag 一致）；发布线读不到时退回 main 版号。
+        self.remote_label.setText(f"V{release}" if release else f"v{remote}")
         self.remote_label.set_role("title")
         self.check_btn.setEnabled(True)
         self.download_btn.set_variant("ghost")
         current_text = f"v{self._running}"
+        commit_note = f"（CNB main {commit[:7]}）" if commit else ""
+        commit_inline = f"，CNB main {commit[:7]}" if commit else ""
+
+        # 同版本时的文案（打包版与源码版共用）：发布线低于当前版本说明这个版本还没发布，
+        # 不能再说“已是最新”；release 为空表示解析失败 / 已降级，维持原本文案。
+        same_text, same_role = f"已是最新版本 {current_text}{commit_note}", "ok"
+        try:
+            unpublished = (bool(release)
+                           and updater.version_relation(release, self._running) == "older")
+        except updater.UpdateError:
+            unpublished = False
+        if unpublished:
+            same_text = f"发布渠道最新版本 V{release}，当前 {current_text} 尚未发布{commit_note}"
+            same_role = "hint"
 
         if self._packaged:
             self.download_btn.set_text("下载并更新")
             self.download_btn.set_variant("ghost")
-            if remote_t > current_t:
-                self._set_status(f"发现新版本 v{remote}（当前 {current_text}）", "accent")
+            if relation == "newer":
+                self._set_status(
+                    f"发现新版本 v{remote}（当前 {current_text}{commit_inline}）", "accent")
                 self.download_btn.set_variant("primary")
                 self.download_btn.setEnabled(True)
-            elif remote_t == current_t:
-                self._set_status(f"已是最新版本 {current_text}", "ok")
+            elif relation == "same":
+                self._set_status(same_text, same_role)
                 self.download_btn.setEnabled(False)
             else:
-                self._set_status(f"线上版本 v{remote} 低于当前版本 {current_text}", "hint")
+                self._set_status(f"线上版本 v{remote} 低于当前版本 {current_text}{commit_note}",
+                                 "hint")
                 self.download_btn.setEnabled(False)
             return
 
-        if remote_t > current_t:
-            self._set_status(f"发现新版本 v{remote}（当前 {current_text}）", "accent")
+        if relation == "newer":
+            self._set_status(f"发现新版本 v{remote}（当前 {current_text}{commit_inline}）", "accent")
             self.download_btn.set_text("下载并更新")
             self.download_btn.set_variant("primary")
             self.download_btn.setEnabled(True)
-        elif remote_t == current_t:
-            self._set_status(f"已是最新版本 {current_text}", "ok")
+        elif relation == "same":
+            self._set_status(same_text, same_role)
             self.download_btn.set_text("重新下载并覆盖")
             self.download_btn.setEnabled(True)
         else:
-            self._set_status(f"线上版本 v{remote} 低于当前版本 {current_text}", "hint")
+            self._set_status(f"线上版本 v{remote} 低于当前版本 {current_text}{commit_note}", "hint")
             self.download_btn.set_text("无需更新")
             self.download_btn.setEnabled(False)
 
