@@ -15,6 +15,7 @@ import difflib
 import json
 import re
 import threading
+import time
 from urllib.parse import quote
 
 import httpx
@@ -46,6 +47,7 @@ _SOURCE_ALIAS = {
     "custom": "custom", "自定义": "custom", "自建": "custom",
 }
 _JSON_LYRIC_KEYS = ("syncedLyrics", "synced_lyrics", "lyrics", "lyric", "lrc", "text")
+FAIL_RETRY_S = 45.0     # 取词失败后多久允许重试：避免一次网络抖动让整首歌都没有歌词
 
 
 def parse_lrc(text: str) -> list[tuple[float, str]]:
@@ -64,7 +66,11 @@ def parse_lrc(text: str) -> list[tuple[float, str]]:
     i = 0
     while i < len(out) and (not out[i][1] or (out[i][0] < 40 and _CREDIT.match(out[i][1]))):
         i += 1
-    return out[i:]
+    out = out[i:]
+    # 去掉结尾连续的空歌词行：进度被钉到曲尾时，空行会让界面显示不出歌词
+    while out and not out[-1][1]:
+        out.pop()
+    return out
 
 
 def _clean_title(title: str) -> str:
@@ -209,6 +215,7 @@ class LyricsService(QtCore.QObject):
         ui(lambda: None)
         self._client = httpx.Client(timeout=httpx.Timeout(8.0, connect=4.0), headers=HEADERS)
         self._cache: dict[str, Lyrics | None] = {}
+        self._retry_at: dict[str, float] = {}      # 取词失败后的最早重试时刻
         self._pending: set[str] = set()
         self._lock = threading.Lock()
 
@@ -225,26 +232,40 @@ class LyricsService(QtCore.QObject):
         k = self.key(m)
         with self._lock:
             if k in self._cache:
-                return self._cache[k]
+                if self._cache[k] is not None:
+                    return self._cache[k]
+                # 命中负缓存：45 秒后重试，避免一次网络抖动让整首歌都没有歌词
+                retry_at = self._retry_at.get(k)
+                if retry_at is None or time.monotonic() < retry_at:
+                    return None
+                self._cache.pop(k, None)
+                self._retry_at.pop(k, None)
             if k in self._pending:
                 return None
             self._pending.add(k)
-        run_bg(self._fetch, dict(m), on_done=lambda res, k=k: self._done(k, res),
-               on_error=lambda e, k=k: self._done(k, None))
+        run_bg(self._fetch, dict(m), on_done=lambda res, k=k: self._done(k, res[0], res[1]),
+               on_error=lambda e, k=k: self._done(k, None, True))
         return None
 
-    def _done(self, k: str, res):
+    def _done(self, k: str, res, failed: bool = False):
         with self._lock:
             self._pending.discard(k)
             self._cache[k] = res
+            if failed and res is None:
+                self._retry_at[k] = time.monotonic() + FAIL_RETRY_S
+            else:
+                self._retry_at.pop(k, None)
             if len(self._cache) > 200:
-                self._cache.pop(next(iter(self._cache)))
+                old = next(iter(self._cache))
+                self._cache.pop(old, None)
+                self._retry_at.pop(old, None)
         self.ready.emit(k)
 
     def clear(self):
         """歌词源配置变化后清掉缓存，让当前歌曲按新顺序重新取一次。"""
         with self._lock:
             self._cache.clear()
+            self._retry_at.clear()
 
     @staticmethod
     def _sources() -> list[str]:
@@ -257,7 +278,9 @@ class LyricsService(QtCore.QObject):
         return out or ["netease", "lrclib", "custom"]
 
     # ---------------- 网络 ----------------
-    def _fetch(self, m: dict) -> Lyrics | None:
+    def _fetch(self, m: dict) -> tuple[Lyrics | None, bool]:
+        """-> (歌词, 是否有源报错且最终没有歌词)；全部源正常返回但确实没词不算失败。"""
+        errored = False
         for source in self._sources():
             try:
                 if source == "netease":
@@ -268,10 +291,11 @@ class LyricsService(QtCore.QObject):
                     lyr = self._fetch_custom(m)
             except Exception as e:  # noqa: BLE001  单个源失败不影响后续回退
                 print(f"[lyrics] {source} 获取失败：{e}")
+                errored = True
                 lyr = None
             if lyr:
-                return lyr
-        return None
+                return lyr, False
+        return None, errored
 
     # ---------------- 网易云 ----------------
     def _fetch_netease(self, m: dict) -> Lyrics | None:
@@ -293,6 +317,8 @@ class LyricsService(QtCore.QObject):
             songs = self._netease_search(query)
             cands = []
             for song in songs:
+                if not isinstance(song, dict):
+                    continue
                 artists = song.get("artists") or song.get("ar") or []
                 if not isinstance(artists, list):
                     artists = []
@@ -317,7 +343,9 @@ class LyricsService(QtCore.QObject):
     def _netease_search(self, query: str) -> list[dict]:
         r = self._client.get(API + "/search/get/web", params={"s": query, "type": 1, "limit": 8})
         r.raise_for_status()
-        return ((r.json().get("result") or {}).get("songs")) or []
+        result = r.json().get("result")
+        songs = result.get("songs") if isinstance(result, dict) else None
+        return songs if isinstance(songs, list) else []
 
     def _netease_lyric(self, sid: str) -> Lyrics | None:
         r = self._client.get(API + "/song/lyric", params={"id": sid, "lv": 1, "tv": -1})

@@ -6,7 +6,10 @@
   - "checkPlayPrivilege" / "playOneTrackInPlayingList"  当前歌曲（id / 歌名 / 歌手 / 专辑 / 时长 / 封面）
   - "native播放资源load完成"                              真正开始出声
   - "setPlayingPosition", 秒                             拖动进度条后的位置
-  - "native播放state", 1|2                               1 = 播放，2 = 暂停
+  - "native播放state", 1|2|…                             1 = 播放，2 = 暂停，其它 = 停止
+  - "stop playId=" / "native播放结束" / "onPlayEnd handle reason"  停止 / 一曲结束（带 playedTime）
+  - "setPlaying","enter nativePlay"                     起播（恢复播放没有日志样本，主要靠音频会话 / SMTC 判断）
+3.x 的日志里没有暂停与恢复事件，暂停时的状态改由系统音频会话（IAudioSessionControl）判断。
 日志是逐字节替换编码的（解码公式来自社区项目 netease-cloudmusic-detector，MIT）。
 
 只解析歌名 / 歌手 / 专辑 / 时长 / 歌曲 id / 封面 / 进度；日志里带签名的播放地址不会被读取或保存。
@@ -22,9 +25,20 @@ import time
 
 import psutil
 
+try:
+    from pycaw.utils import AudioUtilities as _AudioUtilities
+except Exception:  # noqa: BLE001
+    try:
+        from pycaw.pycaw import AudioUtilities as _AudioUtilities   # 旧版 pycaw 没有 pycaw.utils
+    except Exception:  # noqa: BLE001  pycaw 缺失时不做会话判定，行为与旧版一致
+        _AudioUtilities = None
+
 ELOG = os.path.expandvars(r"%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog")
 PRELOAD_BYTES = 4 * 1024 * 1024     # 启动时只回看日志末尾这么多字节
 MAX_CARRY = 1024 * 1024
+_AUDIO_ACTIVE = 1                   # AudioSessionState.Active
+PROBE_PLAY_S = 2.0                  # 播放中多久探测一次音频会话
+PROBE_PAUSE_S = 2.0                 # 暂停中多久探测一次（恢复播放靠它发现，2 秒够快且开销很小）
 
 # 解码表：密文字节 -> 明文字节
 _TABLE = bytes(((((b >> 4) ^ (((b & 15) + 8) % 16)) % 16) * 16 + (b >> 6) * 4 + ((~(b >> 4)) & 3)) & 0xFF
@@ -37,6 +51,7 @@ NEWLINE = _INV[0x0A]                 # 日志里的换行也是编码过的
 _HEADER = re.compile(r"^\[(\d+):(\d+):(\d{4}/\d{6}):(\d+):([A-Z]+):")
 _SEEK = re.compile(r'"setPlayingPosition"\s*,\s*(-?\d+(?:\.\d+)?)')
 _STATE = re.compile(r'"native[^"]*state"\s*,\s*(\d+)')
+_STOP = re.compile(r'"stop playId="\s*,\s*"([^"]*)"')
 _EXIT = re.compile(r"Process\s+(\d+)\s+exited")
 
 _k32 = ctypes.WinDLL("kernel32")
@@ -84,6 +99,8 @@ class NeteaseLog:
         self._lock = threading.Lock()
         self._offset = -1
         self._carry = b""
+        self._probe_ok = _AudioUtilities is not None   # 音频会话探测可用（一次失败永久停用）
+        self._com = False                              # 媒体线程里的 COM 只初始化一次
         self._reset()
 
     def _reset(self):
@@ -93,9 +110,14 @@ class NeteaseLog:
         self.anchor = 0.0           # 播放中：位置 = pos + (now - anchor)
         self.anchored = False
         self.pid = 0
+        self._probe_t = 0.0
+        self._probe_hits = 0
+        self._probe_active = 0.0    # 最后一次确认音频会话 Active 的时刻（冻结时用它）
+        self._ended = False         # 本首歌已播完（用于单曲循环 / 重播同 id 的复位）
+        self._stop_at = 0.0         # 最近一次停止 / 结束的日志时刻（切歌时忽略紧跟的 setPlaying）
 
     # ---------------- 读取 ----------------
-    def poll(self):
+    def poll(self, smtc_playing: bool | None = None):
         try:
             size = os.path.getsize(self.path)
         except OSError:
@@ -111,6 +133,7 @@ class NeteaseLog:
             elif size > self._offset:
                 self._read(self._offset, size)
             self._offset = size
+            self._sync_playback(smtc_playing)
 
     def _read(self, start: int, end: int, skip_partial: bool = False):
         try:
@@ -136,6 +159,20 @@ class NeteaseLog:
     def _now_pos(self, at: float) -> float:
         return self.pos + max(0.0, at - self.anchor) if self.playing else self.pos
 
+    def _freeze(self, at: float):
+        """暂停/停止/切歌：把外推位置定住，恢复播放时从这里继续。"""
+        if self.playing:
+            self.pos = self._now_pos(at)
+            self.playing = False
+        self.anchor, self.anchored = at, True
+
+    def _resume(self, at: float):
+        """从冻结位置继续，不把停顿时长算进进度。"""
+        if not self.playing:
+            self.anchor, self.playing = at, True
+        # 已有明确进度：同一首歌中途再出现一次 load 完成（换音质 / 换输出设备）不要打回 0
+        self.anchored = True
+
     def _line(self, line: str):
         if not line.startswith("[") or "【playing】" not in line and "exit" not in line:
             return
@@ -153,10 +190,16 @@ class NeteaseLog:
             return
         if '"checkPlayPrivilege"' in line or '"playOneTrackInPlayingList"' in line:
             t = _track(_json(line))
-            if t and (self.track is None or t["id"] != self.track["id"]):
+            if t and self.track and t["id"] == self.track["id"] and self._ended:
+                # 单曲循环 / 重播同一首：结束之后又起播，从 0 重新计时
+                self.playing, self.pos, self.anchor, self.anchored, self._ended = True, 0.0, at, False, False
+                self._probe_active = 0.0
+            elif t and (self.track is None or t["id"] != self.track["id"]):
                 self.track, self.pid = t, pid
                 self.playing = '"playOneTrackInPlayingList"' in line
                 self.pos, self.anchor, self.anchored = 0.0, at, False
+                self._probe_active = 0.0                 # 新歌：别拿上一首的 Active 时刻去冻结
+                self._ended = False
             elif t and self.track and not self.track.get("title"):
                 self.track.update({k: v for k, v in t.items() if v})
             return
@@ -166,9 +209,36 @@ class NeteaseLog:
             return
         stt = _STATE.search(line)
         if stt:
-            cur = self._now_pos(at)
-            self.playing = stt.group(1) == "1"
-            self.pos, self.anchor, self.anchored = cur, at, True
+            # 1 = 播放，2 = 暂停，0/3/4… = 停止；暂停与停止都冻结在当前位置
+            if stt.group(1) == "1":
+                self._resume(at)
+            else:
+                self._freeze(at)
+            return
+        if _STOP.search(line):
+            self._stop_at = at
+            self._freeze(at)
+            return
+        if "native播放结束" in line or "onPlayEnd handle reason" in line:
+            d = _json(line)
+            ended = isinstance(d, dict) and d.get("reason") == "end"
+            played = None
+            if ended:
+                try:
+                    played = max(0.0, float(d.get("playedTime")) / 1000.0)
+                except (TypeError, ValueError):
+                    played = None
+            self._stop_at = at
+            self._freeze(at)
+            if played is not None:                  # 一曲结束：位置定在真正播完的位置
+                self.pos = played
+            if ended:                               # 标记播完：同 id 再次起播时复位到 0
+                self._ended = True
+            return
+        if '"setPlaying"' in line and "enter nativePlay" in line:
+            # stop / 结束后的 setPlaying 是切歌起播：1 秒内不把刚冻结的状态翻回播放
+            if self.track and at - self._stop_at > 1.0:
+                self._resume(at)
             return
         if '"native' in line and "load" in line and "完成" in line:
             d = _json(line) or {}
@@ -178,6 +248,92 @@ class NeteaseLog:
             elif sid and (self.track is None or sid != self.track["id"]):
                 self.track = {"id": sid, "title": "", "artist": "", "album": "", "duration": 0.0, "cover": ""}
                 self.playing, self.pos, self.anchor, self.anchored, self.pid = True, 0.0, at, False, pid
+                self._probe_active = 0.0                 # 新歌：别拿上一首的 Active 时刻去冻结
+                self._ended = False
+
+    # ---------------- 播放状态探测 ----------------
+    def _sync_playback(self, hint: bool | None):
+        """SMTC 有明确状态时以它为准；没有 hint 才用音频会话判断（两者不互相翻回）。"""
+        now = time.monotonic()
+        if hint is not None:                    # SMTC 有明确状态时以它为准，不再跑音频探测
+            if bool(hint) != self.playing:
+                if hint:
+                    self._resume(now)
+                else:
+                    self._freeze(now)
+            return
+        self._probe_audio(now)
+
+    def _probe_audio(self, now: float):
+        """用系统音频会话状态判断播放 / 暂停：网易云 3.x 的日志里没有暂停事件。"""
+        if not self._probe_ok or not self.track or not self.pid:
+            return
+        wait = PROBE_PLAY_S if self.playing else PROBE_PAUSE_S
+        if now - self._probe_t < wait:
+            return
+        self._probe_t = now
+        state = self._session_state()
+        if state is None:
+            return
+        if state:
+            self._probe_active = now                    # 记下最后一次确认在出声的时刻
+            self._probe_hits = 0
+            self._resume(now)
+        elif self.playing:
+            self._probe_hits += 1
+            if self._probe_hits >= 2:               # 连续两次 Inactive 才冻结，避免缓冲 / 切歌瞬间误判
+                # 冻结点取最后一次确认在出声的时刻，避免把两次探测间隔算进进度
+                self._freeze(self._probe_active or now)
+                self._probe_active = 0.0
+                self._probe_hits = 0
+        else:
+            self._probe_hits = 0
+
+    def _session_state(self):
+        """True = 在播，False = 暂停 / 停止，None = 无法判断（没找到会话或出错）。"""
+        if not self._probe_ok or _AudioUtilities is None:
+            return None
+        try:
+            if not self._com:
+                import comtypes
+                try:
+                    comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+                except Exception:  # noqa: BLE001
+                    try:
+                        comtypes.CoInitialize()
+                    except Exception:  # noqa: BLE001  已被其它库初始化：沿用现有套间
+                        pass
+                self._com = True                    # 只在媒体线程里做一次（守护线程，不反初始化）
+            sessions = list(_AudioUtilities.GetAllSessions())
+            found = False
+            # 第一遍只比进程号：不碰 sess.Process，权限不足的进程也能判
+            for sess in sessions:
+                try:
+                    if int(getattr(sess, "ProcessId", 0) or 0) != self.pid:
+                        continue
+                    found = True
+                    if int(getattr(sess, "State", 0)) == _AUDIO_ACTIVE:
+                        return True
+                except Exception:  # noqa: BLE001  单个会话读不到就跳过
+                    continue
+            # 第二遍按进程名兜底（播放器重启后进程号对不上）
+            if not found:
+                for sess in sessions:
+                    try:
+                        proc = getattr(sess, "Process", None)
+                        name = (proc.name() or "").lower() if proc is not None else ""
+                        if "cloudmusic" not in name:
+                            continue
+                        found = True
+                        if int(getattr(sess, "State", 0)) == _AUDIO_ACTIVE:
+                            return True
+                    except Exception:  # noqa: BLE001  权限不足等：跳过这一项
+                        continue
+            return False if found else None        # 一个都没找到：可能走了别的输出设备，不判断
+        except Exception as e:  # noqa: BLE001  一次失败永久停用，不拖慢 0.7 秒轮询
+            self._probe_ok = False
+            print(f"[netease] 音频会话探测已停用：{e}")
+            return None
 
     # ---------------- 输出 ----------------
     def snapshot(self) -> dict | None:

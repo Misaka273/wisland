@@ -113,6 +113,8 @@ class MediaService(QtCore.QObject):
         self._track_key = None
         self._cover_tries = 0
         self._last_emit = None
+        self._play_since: float | None = None   # 本次连续播放的起点（用于封顶时间线外推）
+        self._play_key = None
         self._netease = NeteaseLog()
 
     # ---------------- 生命周期 ----------------
@@ -195,29 +197,33 @@ class MediaService(QtCore.QObject):
     async def _poll(self):
         sessions = list(self._mgr.get_sessions() or [])
         s = self._choose(sessions)
+        aid = (s.source_app_user_model_id or "").lower() if s is not None else ""
+        smtc_playing = None                     # SMTC 没给出明确状态时为 None
+        if s is not None:
+            try:
+                info = s.get_playback_info()
+                if info is not None:
+                    smtc_playing = int(info.playback_status) == _PLAYING
+            except Exception:  # noqa: BLE001
+                smtc_playing = None
         # 网易云默认不接入系统媒体控件（即使接入也没有进度），优先用它的本地日志
         ne = None
         if cfg.get("media.netease_log", True):
             try:
-                self._netease.poll()
+                self._netease.poll(smtc_playing if "cloudmusic" in aid else None)
                 ne = self._netease.snapshot()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
         if ne is not None:
-            aid = (s.source_app_user_model_id or "").lower() if s is not None else ""
-            smtc_playing = False
-            if s is not None:
-                try:
-                    info = s.get_playback_info()
-                    smtc_playing = info is not None and int(info.playback_status) == _PLAYING
-                except Exception:  # noqa: BLE001
-                    pass
             if s is None or "cloudmusic" in aid or (ne["playing"] and not smtc_playing):
                 self._session = s if s is not None and "cloudmusic" in aid else None
                 await self._publish_netease(ne)
                 return
         self._session = s
         if s is None:
+            # 会话消失后同一首歌再回来时 key 可能不变：清掉连续播放起点，避免封顶沿用旧值
+            self._play_since = None
+            self._play_key = None
             st = _empty_state()
             if self.state.get("has_session") or self._last_emit is None:
                 self._track_key = None
@@ -241,6 +247,14 @@ class MediaService(QtCore.QObject):
             can_prev = bool(info.controls.is_previous_enabled)
             can_next = bool(info.controls.is_next_enabled)
 
+        key = (app_id, title, artist, album)
+        mono = time.monotonic()
+        if playing:
+            if self._play_since is None or key != self._play_key:
+                self._play_since, self._play_key = mono, key
+        else:
+            self._play_since = None
+
         pos = dur = 0.0
         try:
             tl = s.get_timeline_properties()
@@ -256,6 +270,10 @@ class MediaService(QtCore.QObject):
                         if lut.tzinfo is None:
                             lut = lut.replace(tzinfo=_dt.timezone.utc)
                         age = (now - lut).total_seconds()
+                        if self._play_since is not None:
+                            # 只按「本次连续播放已持续的时间」外推：暂停 / 缓冲期间 last_updated_time
+                            # 可能陈旧，不封顶会把整段暂停时长算进进度，恢复播放后歌词直接跳到结尾。
+                            age = min(age, max(0.0, mono - self._play_since) + 0.3)
                         if 0 < age < 6 * 3600:
                             pos += age
                 if dur > 0:
@@ -270,7 +288,6 @@ class MediaService(QtCore.QObject):
             "can_prev": can_prev, "can_next": can_next, "song_id": "", "source": "smtc",
         }
 
-        key = (app_id, title, artist, album)
         if key != self._track_key:
             self._track_key = key
             self._cover_tries = 0
