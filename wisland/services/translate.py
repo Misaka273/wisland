@@ -24,6 +24,7 @@ from wisland.core.bg import launch, run_bg, ui
 from wisland.core.config import DATA_DIR, DEFAULTS, cfg, expand
 
 from .translate_transport import friendly_error, request_translation
+from .usage import balance_text, record_usage
 
 HISTORY_PATH = DATA_DIR / "translate_history.json"
 HISTORY_MAX = 30
@@ -87,6 +88,11 @@ class TranslateService(QtCore.QObject):
     def has_key(self) -> bool:
         return not bool(self._settings().get("error"))
 
+    def balance(self) -> str:
+        """查询 DeepSeek 账户余额；自定义接口只提示到服务商后台查看。"""
+        info = self._settings()
+        return balance_text(str(info.get("api_key") or ""), str(info.get("base_url") or ""))
+
     def _http(self) -> httpx.Client:
         with self._client_lock:
             if self._client is None or self._client.is_closed:
@@ -116,8 +122,11 @@ class TranslateService(QtCore.QObject):
     def _work(self, rid: int, text: str, target_language: str):
         if not self._alive(rid):
             return  # 还没开始就已被更新的请求取代
+        usage: dict = {}
+        base = ""
         try:
             info = self._settings()
+            base = str(info.get("base_url") or "")
             err = str(info.get("error") or "")
             if err:
                 raise RuntimeError(err)
@@ -135,7 +144,13 @@ class TranslateService(QtCore.QObject):
                     raise TimeoutError()
 
             parts: list[str] = []
-            for piece, _usage in request_translation(self._http(), info, messages, max_tokens, checkpoint):
+            # 官方 DeepSeek 接口才请求流式用量；自定义 / 第三方接口不额外加参数。
+            from .translate_platforms import DEFAULT_BASE_URL
+            official = base.rstrip("/") in (DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/v1")
+            for piece, chunk_usage in request_translation(self._http(), info, messages, max_tokens,
+                                                          checkpoint, include_usage=official):
+                if chunk_usage:
+                    usage.update(chunk_usage)
                 if piece:
                     parts.append(piece)
                     self.delta.emit(rid, piece)
@@ -151,6 +166,9 @@ class TranslateService(QtCore.QObject):
         except Exception as e:  # noqa: BLE001
             if self._alive(rid):
                 self.failed.emit(rid, friendly_error(e))
+        finally:
+            if usage:
+                record_usage(base, usage)
 
     # ---------- history ----------
     def _load_history(self) -> list[dict]:

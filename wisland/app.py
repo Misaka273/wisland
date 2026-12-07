@@ -70,17 +70,24 @@ def _G():
     return G
 
 
-def autostart_enabled() -> bool:
+def _registered_autostart() -> str:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, "wisland")
-            return True
+            return winreg.QueryValueEx(k, "wisland")[0]
     except OSError:
-        return False
+        return ""
+
+
+def autostart_enabled() -> bool:
+    # 比较完整命令：注册表里是别的启动方式（例如用户手动改过）时不显示为已开启
+    return _registered_autostart().casefold() == _autostart_cmd().casefold()
 
 
 def _autostart_cmd() -> str:
-    """开机自启命令：打包后用 exe 自己；源码运行通过 wisland.vbs（不会弹出终端窗口）。"""
+    """开机自启命令：安装版优先用带运行时的 pythonw；打包版用 exe 自己；源码版走 wisland.vbs（不会弹出终端窗口）。"""
+    pyw = ROOT / "runtime" / "pythonw.exe"
+    if pyw.is_file():
+        return f'"{pyw}" -B "{ROOT / "run.pyw"}"'
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
     wscript = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wscript.exe")
@@ -89,13 +96,10 @@ def _autostart_cmd() -> str:
 
 def fix_autostart():
     """旧版本直接用 .venv/Scripts/pythonw.exe 自启：在 uv 创建的环境里会弹出终端窗口，
-    关掉窗口灵动岛也会退出。检测到旧的命令就改成通过 wisland.vbs 启动。"""
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            cur, _ = winreg.QueryValueEx(k, "wisland")
-    except OSError:
-        return
-    if cur != _autostart_cmd():
+    关掉窗口灵动岛也会退出。检测到旧的命令就改成通过 wisland.vbs / 自带运行时启动。"""
+    cur = _registered_autostart().casefold()
+    old_python = str(ROOT / ".venv" / "Scripts" / "pythonw.exe").casefold()
+    if old_python in cur and str(ROOT / "run.pyw").casefold() in cur:
         try:
             set_autostart(True)
         except OSError:
@@ -106,7 +110,7 @@ def set_autostart(on: bool):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             winreg.SetValueEx(k, "wisland", 0, winreg.REG_SZ, _autostart_cmd())
-        else:
+        elif autostart_enabled():
             try:
                 winreg.DeleteValue(k, "wisland")
             except OSError:
@@ -190,6 +194,7 @@ def main():
     from .ui.pages.info import StocksPage, WeatherPage
     from .ui.pages.system import ControlsPage, styled_menu
     from .ui.pages.tools import ClipboardPage, TranslatePage
+    from .ui.pages.usage import UsagePage
     from .ui.settings import SECTION_OPTIONS, SettingsWindow
     from .ui.theme import KIND_COLORS, KIND_LIGHT_COLORS, THEME_NAMES, G, theme
     from .ui.brand import kind_pixmap
@@ -232,7 +237,7 @@ def main():
         print("[notify] 初始化打开应用路径失败：", e)
 
     pages = [HomePage(ctx), MessagesPage(ctx), StocksPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
-             ClipboardPage(ctx), TranslatePage(ctx)]
+             ClipboardPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages
 
@@ -702,6 +707,10 @@ def main():
         for mode, label in (("hover", "悬停展开"), ("always", "常驻展开"), ("never", "长关")):
             a = em.addAction(("✓  " if island.expand_mode() == mode else "    ") + label)
             a.triggered.connect(lambda _=False, m=mode: island.set_expand_mode(m))
+        a = menu.addAction("收起时显示极简细边")
+        a.setCheckable(True)
+        a.setChecked(island.edge_strip)
+        a.triggered.connect(island.set_edge_strip)
         sm = menu.addMenu("显示板块")
         for key, label in SECTIONS:
             a = sm.addAction(("✓  " if page_on(key) else "    ") + label)
@@ -763,8 +772,41 @@ def main():
     tray = QtWidgets.QSystemTrayIcon(QtGui.QIcon(glyph_pixmap(G.APPS, 32, QtGui.QColor("#4f8cff"))), app)
     tray.setToolTip("wisland 灵动岛")
     tmenu = QtWidgets.QMenu()
-    tmenu.aboutToShow.connect(lambda: (tmenu.clear(), tmenu.addAction("展开 / 收起").triggered.connect(island.toggle),
-                                       build_menu(tmenu)))
+
+    def foreground_island():
+        """托盘「唤醒灵动岛」：全屏隐藏 / 最小化后也能把岛叫回来并展开。"""
+        island.set_fullscreen_hidden(False)
+        island.showNormal()
+        island.expand()
+        island.raise_()
+        island.request_focus()
+
+    def build_apps_menu(menu: QtWidgets.QMenu):
+        import psutil
+
+        menu.clear()
+        windows = ctx.windows.list_windows()
+        for window in windows:
+            action = menu.addAction(window["title"].replace("&", "&&"))
+            action.triggered.connect(lambda _, h=window["hwnd"]: ctx.windows.activate(h))
+        visible = {w["exe"].lower() for w in windows}
+        running = {(p.info["name"] or "").lower() for p in psutil.process_iter(["name"])}
+        for exe in cfg.get("apps.restore_hotkey") or {}:
+            if exe.lower() in running - visible:
+                action = menu.addAction(exe)
+                action.triggered.connect(lambda _, e=exe: ctx.windows.restore_running(e))
+        if not menu.actions():
+            menu.addAction("没有可唤醒的窗口").setEnabled(False)
+
+    def build_tray_menu():
+        tmenu.clear()
+        tmenu.addAction("唤醒灵动岛").triggered.connect(foreground_island)
+        tmenu.addAction("展开 / 收起").triggered.connect(lambda: island.toggle())
+        apps_menu = tmenu.addMenu("唤醒应用窗口")
+        apps_menu.aboutToShow.connect(lambda: build_apps_menu(apps_menu))
+        build_menu(tmenu)
+
+    tmenu.aboutToShow.connect(build_tray_menu)
     tray.setContextMenu(tmenu)
     tray.activated.connect(lambda r: island.toggle() if r == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger else None)
     tray.show()

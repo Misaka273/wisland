@@ -343,7 +343,8 @@ class LyricsService(QtCore.QObject):
     def _netease_search(self, query: str) -> list[dict]:
         r = self._client.get(API + "/search/get/web", params={"s": query, "type": 1, "limit": 8})
         r.raise_for_status()
-        result = r.json().get("result")
+        data = r.json()
+        result = data.get("result") if isinstance(data, dict) else None
         songs = result.get("songs") if isinstance(result, dict) else None
         return songs if isinstance(songs, list) else []
 

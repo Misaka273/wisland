@@ -28,6 +28,7 @@ DEFAULTS: dict = {
         "edge": "top",              # top / bottom / left / right
         "pos": 0.5,                 # 沿边位置 0..1
         "screen": 0,
+        "screen_name": "",          # 记住显示器名称（拖动跨屏后写回）；空 = 沿用 screen 序号
         "theme": "auto",            # auto / light / dark
         "font_family": "",          # 自定义字体（本机字体库里的 family 名）；空 = 内置字体栈
         "hide_fullscreen": False,      # True = 前台全屏（游戏/视频）时隐藏灵动岛
@@ -46,6 +47,7 @@ DEFAULTS: dict = {
         "expand_mode": "hover",     # hover = 悬停展开 / always = 常驻展开 / never = 保持收起
         "pinned": False,            # 旧版"保持展开"（兼容）
         "compact_view": "clock",    # 收起态视图：clock / pet / music（滚轮切换）
+        "edge_strip": False,        # True = 收起时只显示沿吸附边的 4 像素细条（鼠标移上去再展开）
         "auto_cycle_s": 30,         # 时间天气与小形象自动轮换的间隔（秒），0 = 不轮换
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
     },

@@ -8,6 +8,7 @@ from typing import Callable, Optional
 import httpx
 
 from ..services.translate_transport import friendly_error, request_translation
+from ..services.usage import record_usage
 from .http_util import make_client
 
 OnDelta = Optional[Callable[[str], None]]
@@ -172,6 +173,9 @@ class Translator:
         except Exception as e:  # noqa: BLE001
             self.last_error = friendly_error(e)
             raise RuntimeError(self.last_error) from e
+        finally:
+            if self.last_usage:
+                record_usage(info["base_url"], self.last_usage)
         out = "".join(parts).strip()
         if not out:
             raise RuntimeError("翻译接口未返回译文")

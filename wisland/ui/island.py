@@ -41,6 +41,7 @@ FILLET = 13.0                    # 贴边两侧内凹圆角
 BREAK = 64.0                     # 液桥拉断距离
 JOIN = 30.0                      # 靠近到这个距离时液桥伸出
 EDGE_MARGIN = 6
+STRIP_LENGTH, STRIP_DEPTH = 96.0, 4.0   # 极简细边：收起时沿吸附边只留 4 逻辑像素（展开方向长 96）
 LONG_PRESS_MS = 420              # 按住超过这么久算长按：不展开（长按多半是想拖动或误按）
 DRAG_SLOP_MIN = 8                # 至少 8 逻辑像素：单击时的手抖不再被当成拖动
 AVOID_INTERVAL_MS = 1200         # 与其他置顶悬浮窗的避让检测间隔
@@ -269,7 +270,7 @@ class Island(QtWidgets.QWidget):
         self.scr: QtGui.QScreen = self._pick_screen()
         self.mode = "anchored"
         self.expanded = False
-        cw, ch = self.compact.size_hint(vertical=self.edge in ("left", "right"))
+        cw, ch = self.target_size()
         self.sw = Spring(cw, 300, 0.62, 0.2)
         self.sh = Spring(ch, 300, 0.62, 0.2)
         self.fx = Spring(0, 900, 0.78, 0.2)
@@ -369,12 +370,30 @@ class Island(QtWidgets.QWidget):
         theme.changed.connect(self.update)
 
         self._place_initial()
+        QtGui.QGuiApplication.instance().screenRemoved.connect(self._screen_removed)
 
     # ================================================================ 屏幕 / 位置
     def _pick_screen(self) -> QtGui.QScreen:
         screens = QtGui.QGuiApplication.screens()
+        name = str(cfg.get("island.screen_name", "") or "")
+        if name:
+            for scr in screens:
+                if scr.name() == name:
+                    return scr
+            return QtGui.QGuiApplication.primaryScreen()
         i = int(cfg.get("island.screen", 0) or 0)
         return screens[i] if 0 <= i < len(screens) else QtGui.QGuiApplication.primaryScreen()
+
+    def _screen_removed(self, screen):
+        """显示器被拔掉 / 关闭：回到主显示器，别让岛停在已经不存在的屏幕上。"""
+        if screen == self.scr:
+            self.scr = QtGui.QGuiApplication.primaryScreen()
+            if self.mode == "drag":
+                QtWidgets.QApplication.restoreOverrideCursor()
+            self.mode = "anchored"
+            self.drips.clear()
+            self._update_geometry(force=True)
+            self._kick()
 
     def _avail(self) -> QtCore.QRectF:
         """吸附用的矩形：默认是工作区（扣掉任务栏）；全屏贴边时只把"吸附边"那条线插值到物理屏幕边缘。
@@ -463,10 +482,21 @@ class Island(QtWidgets.QWidget):
 
     def target_size(self) -> tuple[float, float]:
         if self.expanded:
-            pg = self.pages[self.stack.currentIndex()]
-            h = PAD - 2 + NAV_H + 8 + pg.preferred_height() + PAD
-            return EXP_W, h
+            return self.expanded_size()
+        if self.edge_strip and self.mode != "drag":
+            if self.edge in ("top", "bottom"):
+                return STRIP_LENGTH, STRIP_DEPTH
+            return STRIP_DEPTH, STRIP_LENGTH
         return self.compact.size_hint(vertical=self.edge in ("left", "right"))
+
+    @property
+    def edge_strip(self) -> bool:
+        return bool(cfg.get("island.edge_strip", False))
+
+    def set_edge_strip(self, enabled: bool):
+        cfg.set("island.edge_strip", enabled)
+        self.poke.snap(0)
+        self._kick()
 
     def expand(self, page: str | None = None):
         if self.mode != "anchored" or self._fs_hidden:
@@ -512,6 +542,8 @@ class Island(QtWidgets.QWidget):
         self._kick()
 
     def toggle(self, page: str | None = None):
+        if page and page not in self.nav.keys():
+            return
         if self.expanded and (page is None or page == self._page_key):
             if self.pinned():
                 self.set_pinned(False)
@@ -654,11 +686,27 @@ class Island(QtWidgets.QWidget):
         QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
         self._kick()
 
+    def _drag_target(self) -> QtCore.QPointF:
+        """拖动落点：光标 + 起始偏移；跨到另一块屏时先把弹簧直接挪过去。
+
+        不同 DPI 的显示器之间可能出现没有逻辑坐标的空隙，弹簧逐帧追过去会卡在中间，
+        所以切屏时直接 snap 到落点，并清掉与旧屏幕相关的液桥 / 液滴。
+        """
+        cursor = QtGui.QCursor.pos()
+        target = QtCore.QPointF(cursor) + self.drag_off
+        screen = QtGui.QGuiApplication.screenAt(cursor)
+        if screen and screen != self.scr:
+            self.scr = screen
+            self.neck_edge = None
+            self.neck_s.snap(0)
+            self.drips.clear()
+            self.fx.snap(target.x())
+            self.fy.snap(target.y())
+        return target
+
     def _end_drag(self):
         QtWidgets.QApplication.restoreOverrideCursor()
-        c = QtCore.QPointF(self.fx.x, self.fy.x)
-        scr = QtGui.QGuiApplication.screenAt(c.toPoint()) or self.scr
-        self.scr = scr
+        c = self._drag_target()
         R = self._avail()
         w, h = self.sw.target, self.sh.target
         body = QtCore.QRectF(c.x() - w / 2, c.y() - h / 2, w, h)
@@ -728,7 +776,7 @@ class Island(QtWidgets.QWidget):
         for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.hug, self._avoid):
             if not s.rest:
                 return True
-        if not self.expanded and not self._fs_hidden:
+        if not self.expanded and not self._fs_hidden and not self.edge_strip:
             return True                  # 收起态：常态动画（圆角呼吸 + 边缘流光）持续运行
         return False
 
@@ -741,11 +789,11 @@ class Island(QtWidgets.QWidget):
             if not (user32.GetAsyncKeyState(0x01) & 0x8000):
                 self._end_drag()
             else:
-                cp = QtCore.QPointF(QtGui.QCursor.pos()) + self.drag_off
+                cp = self._drag_target()
                 self.fx.to(cp.x())
                 self.fy.to(cp.y())
         if not self.expanded:
-            cw, ch = self.compact.size_hint(vertical=self.edge in ("left", "right"))
+            cw, ch = self.target_size()
             if abs(self.sw.target - cw) > 0.5 or abs(self.sh.target - ch) > 0.5:
                 if self.content_a.x < 0.12:
                     self.sw.to(cw, 460, 0.64)
@@ -809,6 +857,7 @@ class Island(QtWidgets.QWidget):
             cfg.set("island.edge", self.edge, save=False)
             cfg.set("island.pos", round(self.pos_frac, 4), save=False)
             screens = QtGui.QGuiApplication.screens()
+            cfg.set("island.screen_name", self.scr.name(), save=False)
             cfg.set("island.screen", screens.index(self.scr) if self.scr in screens else 0)
             self.neck_edge = self.edge
             self.neck_s.to(1)
@@ -861,12 +910,14 @@ class Island(QtWidgets.QWidget):
                 "left": body.left() - line, "right": line - body.right()}[edge]
 
     def _update_geometry(self, force: bool = False):
-        w, h = max(40.0, self.sw.x), max(24.0, self.sh.x)
+        strip = self.edge_strip and self.mode == "anchored" and not self.expanded
+        w = max(STRIP_DEPTH if self.edge_strip else 40.0, self.sw.x)
+        h = max(STRIP_DEPTH if self.edge_strip else 24.0, self.sh.x)
         vx = vy = 0.0
         squash = 0.0
         if self.mode == "anchored":
             pk = clamp(self.poke.x, -0.5, 1.2)
-            if abs(pk) > 0.002 and not self.expanded:
+            if abs(pk) > 0.002 and not self.expanded and not strip:
                 # 可穿透时被鼠标"按住"：整颗水滴朝屏幕边压扁、略微变宽，松开后带回弹
                 if self.edge in ("top", "bottom"):
                     h, w = h * (1 - 0.16 * pk), w * (1 + 0.05 * pk)
@@ -874,6 +925,10 @@ class Island(QtWidgets.QWidget):
                     w, h = w * (1 - 0.16 * pk), h * (1 + 0.05 * pk)
             a = self._anchor_along(w, h, self._avoid.x)   # 加上与其他置顶悬浮窗共存的临时让位偏移
             c = self._center_on_edge(self.edge, a, 0, w, h)
+            if strip and self.edge == "bottom":
+                c.setY(c.y() - 1)
+            elif strip and self.edge == "right":
+                c.setX(c.x() - 1)
             self.neck_edge = self.edge
         elif self.mode == "snap":
             g = self.gap.x
@@ -953,7 +1008,7 @@ class Island(QtWidgets.QWidget):
         path = QtGui.QPainterPath()
         neck = None
         gap_n = 0.0
-        if self.neck_edge:
+        if self.neck_edge and not strip:
             ne = self.neck_edge
             line = self._line(ne)
             gap_n = max(0.0, self._gap_to(ne, body, line))
@@ -971,9 +1026,9 @@ class Island(QtWidgets.QWidget):
             radii = (base_r,) * 4
 
         speed = math.hypot(vx, vy)
-        playing_wave = (self.mode == "anchored" and not self.expanded and self.compact.mode() == "media"
-                        and self.compact.playing())
-        poking = self.mode == "anchored" and abs(self.poke.x) > 0.01
+        playing_wave = (self.mode == "anchored" and not strip and not self.expanded
+                        and self.compact.mode() == "media" and self.compact.playing())
+        poking = self.mode == "anchored" and not strip and abs(self.poke.x) > 0.01
         if speed > 30 or playing_wave or poking:
             pts = body_points(lbody, radii, 4.0)
             wave = None
@@ -1163,6 +1218,12 @@ class Island(QtWidgets.QWidget):
         path = self.path
         if path.isEmpty():
             return
+        if self.edge_strip and not self.expanded and self.mode == "anchored" and min(
+                self.body.width(), self.body.height()) <= STRIP_DEPTH:
+            # 极简细边：直接铺一条主题色细线，不画阴影 / 毛玻璃 / 流光
+            p.fillPath(path, theme.accent)
+            self._bd_prev = None
+            return
         # 1) 柔和阴影（几层半透明描边，廉价近似）
         sp = path.translated(0, 1.5)
         for wdt, a in ((14, 5), (8, 9), (4, 14)):
@@ -1287,8 +1348,8 @@ class Island(QtWidgets.QWidget):
             rad.setColorAt(0, QtGui.QColor(255, 255, 255, 80 if not theme.dark else 55))
             rad.setColorAt(1, QtGui.QColor(255, 255, 255, 0))
             p.strokePath(path, QtGui.QPen(QtGui.QBrush(rad), 1.0))
-        # 6) 收起状态内容
-        if self.compact_a.x > 0.01:
+        # 6) 收起状态内容（极简细边时不画，拖动过程中仍显示胶囊内容）
+        if self.compact_a.x > 0.01 and (not self.edge_strip or self.mode == "drag"):
             pk = clamp(self.poke.x, -0.5, 1.2) if (self.mode == "anchored" and not self.expanded) else 0.0
             _horiz = self.edge in ("top", "bottom")
             _cu = bb.center().x() if _horiz else bb.center().y()
@@ -1308,6 +1369,9 @@ class Island(QtWidgets.QWidget):
     # ================================================================ 鼠标
     def _inside(self, gp: QtCore.QPoint) -> bool:
         lp = QtCore.QPointF(gp - self._win_origin)
+        if self.edge_strip and not self.expanded and self.mode == "anchored":
+            # 细边只有 4px：按像素中心判断，鼠标贴着细线也算命中
+            return self.path.contains(lp + QtCore.QPointF(0.5, 0.5))
         if self.path.contains(lp):
             return True
         return self.body.adjusted(-4, -4, 4, 4).contains(lp)
@@ -1333,7 +1397,7 @@ class Island(QtWidgets.QWidget):
             self._hover_since = self._out_since = None
             return
         inside = self._inside(QtGui.QCursor.pos())
-        if not self.expanded and self.mode == "anchored" and not self._fs_hidden:
+        if not self.expanded and self.mode == "anchored" and not self._fs_hidden and not self.edge_strip:
             # 收起时（任何展开方式）：鼠标靠近就把水滴"挤"一下，离开后带回弹地恢复
             # 只有鼠标进入灵动岛范围才挤压；越靠近中心挤压越强（边缘处几乎不变形）。
             # 靠近但没碰到时只有表情变化（由小形象自己处理），不挤压。
@@ -1419,7 +1483,7 @@ class Island(QtWidgets.QWidget):
 
     def _on_play_button(self, local: QtCore.QPointF) -> bool:
         r = self.compact.play_rect
-        return (r is not None and not self.expanded and self.compact.mode() == "media"
+        return (not self.edge_strip and r is not None and not self.expanded and self.compact.mode() == "media"
                 and r.adjusted(-6, -8, 6, 8).contains(local))
 
     def _on_activity_action(self, local: QtCore.QPointF) -> bool:

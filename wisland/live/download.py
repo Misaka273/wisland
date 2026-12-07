@@ -22,7 +22,9 @@ from .http_util import system_proxy
 from .paths import models_dir
 
 MODEL_REPO = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8"
-VAD_REPO = "csukuangfj/sherpa-onnx-vad-models"
+VAD_REPO = "R4kSo1997/sherpa-onnx-silero-vad-v5"
+# 此版本的文件与下方 sherpa-onnx 官方发布逐字节相同，允许跨镜像续传。
+VAD_REVISION = "4a6e5a75370a3ca741c950f8feda0dbed11c18ac"
 HF_HOST = "https://huggingface.co"
 MIRROR_HOST = "https://hf-mirror.com"
 VAD_GITHUB = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
@@ -49,7 +51,7 @@ def _hf_urls(name: str) -> list[str]:
 
 
 def _vad_urls() -> list[str]:
-    path = f"{VAD_REPO}/resolve/main/silero_vad.onnx"
+    path = f"{VAD_REPO}/resolve/{VAD_REVISION}/silero_vad.onnx"
     urls = [f"{host}/{path}" for host in _endpoints()]
     urls.insert(1, VAD_GITHUB)
     out: list[str] = []

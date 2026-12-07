@@ -3,6 +3,7 @@
     "edge": "top",
     "pos": 0.5,
     "screen": 0,
+    "screen_name": "",
     "theme": "auto",
     "font_family": "",
     "hide_fullscreen": false,
@@ -21,6 +22,7 @@
     "expand_mode": "hover",
     "pinned": false,
     "compact_view": "clock",
+    "edge_strip": false,
     "auto_cycle_s": 30,
     "passthrough": false
   },

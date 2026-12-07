@@ -254,6 +254,8 @@ class StockService(QtCore.QObject):
 
     def _on_data(self, data: dict):
         self._busy = False
+        if not self._running:
+            return                       # 停止后迟到的回调不再更新界面 / 弹提醒
         self._fail_count = 0
         self.last = data
         try:
@@ -266,6 +268,8 @@ class StockService(QtCore.QObject):
 
     def _on_err(self, e: Exception):
         self._busy = False
+        if not self._running:
+            return                       # 已停止：不要再把上一次的错误写回界面
         self._fail_count += 1
         msg = "网络连接失败" if isinstance(e, httpx.TransportError) else f"行情获取失败：{str(e)[:80]}"
         self.last = {"markets": self.last.get("markets", {}), "status": {}, "time": time.time(),
